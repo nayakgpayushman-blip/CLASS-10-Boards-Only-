@@ -1,0 +1,2753 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark"><head>
+<script data-gemini-client-app-runtime="true" data-bard-client-injected="true">(function() {
+  // Rate limit: cap messages per 1000ms window to avoid freezing parent window on infinite log loops
+  var MAX_MESSAGES_PER_SEC = 100;
+  var windowStart = Date.now();
+  var sentCount = 0;
+  function postToParent(msg) {
+    var now = Date.now();
+    if (now - windowStart >= 1000) {
+      windowStart = now;
+      sentCount = 0;
+    }
+    if (sentCount >= MAX_MESSAGES_PER_SEC) {
+      return;
+    }
+    sentCount++;
+    window.parent.postMessage(msg, '*');
+  }
+
+  // 1. Console & Error Interception
+  var originalConsoleLog = console.log;
+  var originalConsoleWarn = console.warn;
+  var originalConsoleError = console.error;
+
+  function stringifyArg(arg) {
+    if (arg instanceof Error) {
+      return arg.message || String(arg);
+    }
+    if (typeof arg === 'object' && arg !== null) {
+      try {
+        return JSON.stringify(arg);
+      } catch (e) {
+        return '[Circular Object]';
+      }
+    }
+    return String(arg);
+  }
+
+  function stringifyArgs(args) {
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+      parts.push(stringifyArg(args[i]));
+    }
+    return parts.join(' ');
+  }
+
+  function getErrorDetails(err) {
+    if (err instanceof Error) {
+      return {
+        message: err.message || String(err),
+        name: err.name || 'Error',
+        stack: err.stack || null
+      };
+    }
+    try {
+      return {
+        message: typeof err === 'string' ? err : JSON.stringify(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    } catch (e) {
+      return {
+        message: String(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    }
+  }
+
+  console.log = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'log',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleLog) {
+      originalConsoleLog.apply(console, args);
+    }
+  };
+
+  console.warn = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'warn',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleWarn) {
+      originalConsoleWarn.apply(console, args);
+    }
+  };
+
+  console.error = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var errArg = null;
+    for (var i = 0; i < args.length; i++) {
+      if (args[i] instanceof Error || (args[i] && typeof args[i] === 'object' && 'stack' in args[i])) {
+        errArg = args[i];
+        break;
+      }
+    }
+    var first = args[0];
+    var details = getErrorDetails(errArg || first);
+    var name = first instanceof Error ? getErrorDetails(first).name : 'ConsoleLoggedError';
+    var message = args.length > 1 ? stringifyArgs(args) : details.message;
+    postToParent({
+      type: 'error',
+      source: 'CONSOLE_ERROR',
+      message: message,
+      name: name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+    if (originalConsoleError) {
+      originalConsoleError.apply(console, args);
+    }
+  };
+
+  window.addEventListener('error', function(event) {
+    var details = event.error ? getErrorDetails(event.error) : {
+      message: event.message || 'Script error',
+      name: 'GlobalError',
+      stack: null
+    };
+    postToParent({
+      type: 'error',
+      source: 'global',
+      message: details.message,
+      name: details.name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  window.addEventListener('unhandledrejection', function(event) {
+    var details = getErrorDetails(event.reason);
+    postToParent({
+      type: 'error',
+      source: 'unhandledrejection',
+      message: details.message || 'Unhandled Promise Rejection',
+      name: details.name || 'UnhandledRejection',
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  // 2. Prevent Scroll Chaining
+(function() {
+  if (window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__) {
+    return;
+  }
+  window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__ = true;
+
+  var SCROLL_KEYS = {
+    'ArrowUp': 1, 'ArrowDown': 1, 'ArrowLeft': 1, 'ArrowRight': 1,
+    ' ': 1, 'Spacebar': 1, 'PageUp': 1, 'PageDown': 1, 'Home': 1, 'End': 1
+  };
+  var HORIZONTAL_KEYS = { 'ArrowLeft': 1, 'ArrowRight': 1 };
+  var SPACE_KEYS = { ' ': 1, 'Spacebar': 1 };
+  var INTERACTIVE_SPACE_SELECTOR =
+    "button, a, summary, [role='button'], [role='checkbox'], [role='tab'], [role='switch'], [role='menuitem'], [role='option'], [role='radio'], [role='slider']";
+
+  function isTextEntryTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    return tagName === 'INPUT' || tagName === 'TEXTAREA' ||
+      tagName === 'SELECT' || target.isContentEditable === true;
+  }
+
+  function isInteractiveSpaceTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    if (tagName === 'BUTTON' || tagName === 'A' || tagName === 'SUMMARY') {
+      return true;
+    }
+    return typeof target.closest === 'function' && Boolean(target.closest(INTERACTIVE_SPACE_SELECTOR));
+  }
+
+  function canScroll(node, horizontal) {
+    var overflows = horizontal ? node.scrollWidth > node.clientWidth
+                               : node.scrollHeight > node.clientHeight;
+    if (!overflows) return false;
+    var style = window.getComputedStyle(node);
+    var overflow = horizontal ? style.overflowX : style.overflowY;
+    return overflow === 'auto' || overflow === 'scroll';
+  }
+
+  function hasScrollableAncestor(target, horizontal) {
+    var node = target;
+    while (node && node !== document.documentElement) {
+      if (canScroll(node, horizontal)) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function rootCanScroll(horizontal) {
+    var scroller = document.scrollingElement || document.documentElement;
+    if (!scroller) return false;
+    return horizontal ? scroller.scrollWidth > window.innerWidth + 1
+                      : scroller.scrollHeight > window.innerHeight + 1;
+  }
+
+  window.addEventListener('keydown', function(event) {
+    if (!SCROLL_KEYS[event.key]) return;
+    if (event.defaultPrevented) return;
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (isTextEntryTarget(event.target)) return;
+    if (SPACE_KEYS[event.key] && isInteractiveSpaceTarget(event.target)) return;
+
+    var horizontal = !!HORIZONTAL_KEYS[event.key];
+    if (rootCanScroll(horizontal)) return;
+    if (hasScrollableAncestor(event.target, horizontal)) return;
+
+    event.preventDefault();
+  }, { passive: false });
+})();
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+  var PROTOCOL_RELATIVE_RE = /^\/\/[^/\s\\]/;
+
+  function postBlocked(href) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(
+        {
+          type: 'blockedRelativeNavigation',
+          href: typeof href === 'string' ? href.slice(0, 200) : ''
+        },
+        '*'
+      );
+    }
+  }
+
+  function parseHttpUrl(raw) {
+    try {
+      var parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed;
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  // SafeContentFrame runs on protocol 'blob:' with origin 'https://<hash>.scf.usercontent.goog'
+  // (or on 'https:' under unsafeDocumentWrite), so compare origin regardless of loc.protocol.
+  function isSameSandboxOriginHttpUrl(parsed) {
+    var loc = window.location;
+    return Boolean(loc && loc.origin && loc.origin !== 'null' && parsed.origin === loc.origin);
+  }
+
+  function isSameDocumentHashUrl(parsed) {
+    var loc = window.location;
+    if (!loc || !parsed.hash) {
+      return false;
+    }
+    return (
+      parsed.protocol === loc.protocol &&
+      parsed.origin === loc.origin &&
+      parsed.pathname === loc.pathname &&
+      parsed.search === loc.search
+    );
+  }
+
+  // Action-less forms and href="" resolve to the current blob: URL (plus a query string for GET),
+  // which cannot be re-fetched and lands on an error page instead of reloading the preview.
+  function isCurrentBlobDocumentUrl(parsed) {
+    var loc = window.location;
+    if (!loc || loc.protocol !== 'blob:' || parsed.protocol !== 'blob:') {
+      return false;
+    }
+    var currentHref = typeof loc.href === 'string' ? loc.href : '';
+    return parsed.href.split(/[?#]/)[0] === currentHref.split(/[?#]/)[0];
+  }
+
+  function getExternalBaseUrl() {
+    var baseEl = document.querySelector('base[href]');
+    if (!baseEl) {
+      return null;
+    }
+    var rawBase = (baseEl.getAttribute('href') || '').trim();
+    if (!rawBase) {
+      return null;
+    }
+    var candidate = PROTOCOL_RELATIVE_RE.test(rawBase) ? 'https:' + rawBase : rawBase;
+    var parsed = parseHttpUrl(candidate);
+    if (!parsed || isSameSandboxOriginHttpUrl(parsed)) {
+      return null;
+    }
+    return parsed;
+  }
+
+  function getTargetElement(target) {
+    if (!target) {
+      return null;
+    }
+    return target.nodeType === 1 ? target : target.parentElement || null;
+  }
+
+  function isPrimaryUnmodifiedClick(event) {
+    return (
+      (typeof event.button !== 'number' || event.button === 0) &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    );
+  }
+
+  function openExternalUrl(url) {
+    if (typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  function handleExternalOrSameOriginHttp(event, rawHref, parsed, targetAttr, forceOpenInNewTab) {
+    if (isSameDocumentHashUrl(parsed)) {
+      return;
+    }
+    if (isSameSandboxOriginHttpUrl(parsed)) {
+      event.preventDefault();
+      postBlocked(rawHref);
+      return;
+    }
+    if ((forceOpenInNewTab || targetAttr !== '_blank') && isPrimaryUnmodifiedClick(event)) {
+      event.preventDefault();
+      openExternalUrl(parsed.href);
+    }
+  }
+
+  // Bubble phase on window so guest SPA routers and document click listeners that call
+  // event.preventDefault() run before this fallback intercepts the navigation.
+  window.addEventListener('click', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element || typeof element.closest !== 'function') {
+      return;
+    }
+    var anchor = element.closest('a[href], area[href]');
+    if (!anchor || anchor.hasAttribute('download')) {
+      return;
+    }
+    var rawHref = (anchor.getAttribute('href') || '').trim();
+    // Empty href="" is a cross-document navigation to the current document (or <base href>), so it
+    // falls through to the external-base / blocked handling below instead of returning early.
+    if (rawHref.charAt(0) === '#') {
+      return;
+    }
+    var targetAttr = (anchor.getAttribute('target') || '').trim().toLowerCase();
+    var isBlob = Boolean(window.location && window.location.protocol === 'blob:');
+
+    if (PROTOCOL_RELATIVE_RE.test(rawHref)) {
+      var protoUrl = parseHttpUrl('https:' + rawHref);
+      if (protoUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, protoUrl, targetAttr, isBlob);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawHref)) {
+      var scheme = rawHref.slice(0, rawHref.indexOf(':') + 1).toLowerCase();
+      if (scheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawHref);
+        return;
+      }
+      if (scheme !== 'http:' && scheme !== 'https:') {
+        return;
+      }
+      var httpUrl = parseHttpUrl(rawHref);
+      if (httpUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, httpUrl, targetAttr, false);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedExternal = new URL(rawHref, externalBase.href);
+        if (resolvedExternal.protocol === 'http:' || resolvedExternal.protocol === 'https:') {
+          if (targetAttr !== '_blank' && isPrimaryUnmodifiedClick(event)) {
+            event.preventDefault();
+            openExternalUrl(resolvedExternal.href);
+          }
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawHref);
+  });
+
+  // Bubble-phase submit fallback so relative/same-origin/actionless <form> submissions are blocked
+  // on browsers without Navigation API and on target="_blank" forms while preserving SPA onSubmit
+  // handlers that call event.preventDefault() and in-document method="dialog" forms.
+  window.addEventListener('submit', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element) {
+      return;
+    }
+    var form =
+      element.tagName && element.tagName.toUpperCase() === 'FORM'
+        ? element
+        : typeof element.closest === 'function'
+          ? element.closest('form')
+          : null;
+    if (!form || typeof form.getAttribute !== 'function') {
+      return;
+    }
+    var submitter = event.submitter;
+    var hasSubmitterMethod = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formmethod')
+    );
+    var method = (
+      (hasSubmitterMethod ? submitter.getAttribute('formmethod') : form.getAttribute('method')) || ''
+    )
+      .trim()
+      .toLowerCase();
+    if (method === 'dialog') {
+      return;
+    }
+    var hasSubmitterAction = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formaction')
+    );
+    var rawAction = (
+      (hasSubmitterAction ? submitter.getAttribute('formaction') : form.getAttribute('action')) || ''
+    ).trim();
+
+    if (PROTOCOL_RELATIVE_RE.test(rawAction)) {
+      var protoActionUrl = parseHttpUrl('https:' + rawAction);
+      if (protoActionUrl && isSameSandboxOriginHttpUrl(protoActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawAction)) {
+      var actionScheme = rawAction.slice(0, rawAction.indexOf(':') + 1).toLowerCase();
+      if (actionScheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawAction);
+        return;
+      }
+      if (actionScheme !== 'http:' && actionScheme !== 'https:') {
+        return;
+      }
+      var httpActionUrl = parseHttpUrl(rawAction);
+      if (httpActionUrl && isSameSandboxOriginHttpUrl(httpActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedAction = new URL(rawAction, externalBase.href);
+        if (
+          (resolvedAction.protocol === 'http:' || resolvedAction.protocol === 'https:') &&
+          !isSameSandboxOriginHttpUrl(resolvedAction)
+        ) {
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawAction);
+  });
+
+  // Defense-in-depth for cross-document relative navigations that bypass click/submit (for example
+  // programmatic form.submit() or clicks whose propagation was stopped without preventDefault).
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function(event) {
+      if (
+        event.defaultPrevented ||
+        !event.cancelable ||
+        event.hashChange ||
+        event.downloadRequest ||
+        event.navigationType === 'reload'
+      ) {
+        return;
+      }
+      var dest = event.destination;
+      if (!dest || dest.sameDocument) {
+        return;
+      }
+      var destUrl = typeof dest.url === 'string' ? dest.url.trim() : '';
+      var isBlockedDest = false;
+      if (!destUrl || destUrl === 'about:blank' || destUrl === 'about:blank#blocked') {
+        isBlockedDest = true;
+      } else {
+        try {
+          var parsedDest = new URL(destUrl);
+          if (
+            parsedDest.protocol === 'file:' ||
+            ((parsedDest.protocol === 'http:' || parsedDest.protocol === 'https:') &&
+              isSameSandboxOriginHttpUrl(parsedDest)) ||
+            isCurrentBlobDocumentUrl(parsedDest)
+          ) {
+            isBlockedDest = true;
+          }
+        } catch (err) {
+          isBlockedDest = true;
+        }
+      }
+      if (!isBlockedDest) {
+        return;
+      }
+      event.preventDefault();
+      var sourceEl = event.sourceElement;
+      var reportedHref = '';
+      if (sourceEl && typeof sourceEl.getAttribute === 'function') {
+        reportedHref = (
+          sourceEl.getAttribute('formaction') ||
+          sourceEl.getAttribute('href') ||
+          sourceEl.getAttribute('action') ||
+          ''
+        ).trim();
+        if (!reportedHref && sourceEl.form && typeof sourceEl.form.getAttribute === 'function') {
+          reportedHref = (sourceEl.form.getAttribute('action') || '').trim();
+        }
+      }
+      if (
+        !reportedHref &&
+        destUrl &&
+        destUrl.charAt(0) !== ':' &&
+        destUrl.indexOf('blob:') !== 0 &&
+        destUrl !== 'about:blank' &&
+        destUrl !== 'about:blank#blocked'
+      ) {
+        reportedHref = destUrl;
+      }
+      postBlocked(reportedHref);
+    });
+  }
+})();</script>
+<script data-bard-client-injected="true" data-gemini-inline-edit="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  document.addEventListener('input', function(event) {
+    var target = event.target;
+    if (
+      target &&
+      (target.isContentEditable === true ||
+        (typeof target.hasAttribute === 'function' && target.hasAttribute('contenteditable')))
+    ) {
+      if (!document.documentElement) {
+        return;
+      }
+      var clonedDoc = document.cloneNode(true);
+      var injectedScripts = clonedDoc.querySelectorAll('[data-bard-client-injected="true"]');
+      for (var i = 0; i < injectedScripts.length; i++) {
+        if (injectedScripts[i].parentNode) {
+          injectedScripts[i].parentNode.removeChild(injectedScripts[i]);
+        }
+      }
+      window.parent.postMessage(
+        {
+          type: 'inlineEdit',
+          html: '<!DOCTYPE html>\n' + clonedDoc.documentElement.outerHTML
+        },
+        '*'
+      );
+    }
+  });
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var OVERLAY_SELECTOR =
+    'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="combobox"][aria-expanded="true"]';
+
+  function isVisibleOverlay(element) {
+    if (element.closest('[hidden], [aria-hidden="true"], [inert]')) {
+      return false;
+    }
+    if (window.getComputedStyle(element).visibility === 'hidden') {
+      return false;
+    }
+    for (var cur = element; cur; cur = cur.parentElement) {
+      if (window.getComputedStyle(cur).display === 'none') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function hasOpenOverlay() {
+    var candidates = document.querySelectorAll(OVERLAY_SELECTOR);
+    for (var i = 0; i < candidates.length; i++) {
+      if (isVisibleOverlay(candidates[i])) {
+        return true;
+      }
+    }
+    try {
+      if (document.querySelector('[popover]:popover-open')) {
+        return true;
+      }
+    } catch (err) {}
+    return false;
+  }
+
+  function isNonEmptySearchInput(target) {
+    return Boolean(target) &&
+      target.tagName === 'INPUT' &&
+      typeof target.type === 'string' &&
+      target.type.toLowerCase() === 'search' &&
+      typeof target.value === 'string' &&
+      target.value.length > 0;
+  }
+
+  function hasTextSelection() {
+    var selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    return Boolean(selection) && !selection.isCollapsed && String(selection.toString()).trim().length > 0;
+  }
+
+  function isPlainEscape(event) {
+    return event.key === 'Escape' &&
+      !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      !event.isComposing && !event.repeat && event.keyCode !== 229;
+  }
+
+  var blockedOnCapture = false;
+  window.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape') {
+      blockedOnCapture =
+        hasOpenOverlay() || isNonEmptySearchInput(event.target) || hasTextSelection();
+    }
+  }, { capture: true });
+
+  window.addEventListener('keydown', function(event) {
+    if (!isPlainEscape(event) || event.defaultPrevented || blockedOnCapture) {
+      return;
+    }
+    setTimeout(function() {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'escapeKey' }, '*');
+      }
+    }, 0);
+  });
+})();</script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="theme-color" content="#080c14">
+  <title>CBSE 10 // BOARD 95+ APEX OS (2027)</title>
+  <style>
+    :root {
+      --bg: #080c14;
+      --bg2: #0d1424;
+      --card: #11192c;
+      --card2: #18233b;
+      --input: #0a101e;
+      --border: #1e2b45;
+      --border2: #334568;
+      --cyan: #38bdf8;
+      --cyan-bg: rgba(56, 189, 248, 0.14);
+      --emerald: #10b981;
+      --emerald-bg: rgba(16, 185, 129, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.15);
+      --rose: #f43f5e;
+      --rose-bg: rgba(244, 63, 94, 0.15);
+      --violet: #a78bfa;
+      --violet-bg: rgba(167, 139, 250, 0.15);
+      --text: #e2e8f0;
+      --strong: #ffffff;
+      --dim: #94a3b8;
+      --muted: #64748b;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --rail: 252px;
+      --hdr: 58px;
+      --bnav: 64px;
+    }
+    [data-theme="light"] {
+      --bg: #f4f6f9;
+      --bg2: #ffffff;
+      --card: #ffffff;
+      --card2: #eef2f7;
+      --input: #f8fafc;
+      --border: #cbd5e1;
+      --border2: #94a3b8;
+      --cyan: #0284c7;
+      --cyan-bg: rgba(2, 132, 199, 0.11);
+      --emerald: #059669;
+      --emerald-bg: rgba(5, 150, 105, 0.11);
+      --amber: #d97706;
+      --amber-bg: rgba(217, 119, 6, 0.12);
+      --rose: #e11d48;
+      --rose-bg: rgba(225, 29, 72, 0.11);
+      --violet: #7c3aed;
+      --violet-bg: rgba(124, 58, 237, 0.11);
+      --text: #1e293b;
+      --strong: #0f172a;
+      --dim: #475569;
+      --muted: #64748b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    html, body { min-height: 100dvh; background: var(--bg); color: var(--text); font-family: var(--sans); overflow-x: hidden; -webkit-font-smoothing: antialiased; }
+    .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: var(--bg); }
+    ::-webkit-scrollbar-thumb { background: var(--border2); border-radius: 3px; }
+
+    /* Shell & Sidebar */
+    .shell { display: flex; min-height: 100dvh; width: 100%; max-width: 100vw; overflow-x: hidden; }
+    .rail {
+      position: fixed; top: 0; left: 0; bottom: 0; width: var(--rail);
+      background: var(--bg2); border-right: 1px solid var(--border); z-index: 50;
+      display: flex; flex-direction: column;
+    }
+    .rail-brand { height: var(--hdr); padding: 0 14px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--border); }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 10px var(--emerald); animation: pulse 2s infinite; flex-shrink: 0; }
+    @keyframes pulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:.4;transform:scale(.85)} }
+    .rail-nav { flex: 1; overflow-y: auto; padding: 10px 8px; display: flex; flex-direction: column; gap: 4px; }
+    .nav-btn {
+      width: 100%; min-height: 44px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 8px 11px; border-radius: 9px; border: 1px solid transparent; background: transparent;
+      color: var(--dim); font-size: 12.5px; font-weight: 600; cursor: pointer; text-align: left;
+    }
+    .nav-btn:hover { background: var(--cyan-bg); color: var(--strong); }
+    .nav-btn.active { background: var(--cyan-bg); border-color: var(--cyan); color: var(--cyan); }
+    .kbd { font-family: var(--mono); font-size: 10px; padding: 1px 5px; border-radius: 4px; background: var(--card2); border: 1px solid var(--border); color: var(--muted); }
+    .rail-foot { padding: 10px 12px; border-top: 1px solid var(--border); font-family: var(--mono); font-size: 10px; color: var(--muted); line-height: 1.45; }
+
+    /* Mobile Bottom Nav */
+    .bnav {
+      display: none; position: fixed; left: 0; right: 0; bottom: 0; z-index: 55;
+      background: var(--bg2); border-top: 1px solid var(--border);
+      padding: 4px 6px calc(4px + env(safe-area-inset-bottom));
+    }
+    .bnav-inner { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; max-width: 600px; margin: 0 auto; }
+    .bnav-btn {
+      min-height: 48px; padding: 4px 2px; border-radius: 8px; border: 1px solid transparent;
+      background: transparent; color: var(--dim); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+      font-size: 10px; font-weight: 700; cursor: pointer;
+    }
+    .bnav-btn.active { background: var(--cyan-bg); border-color: var(--cyan); color: var(--cyan); }
+    .bnav-ico { font-size: 16px; line-height: 1; }
+
+    /* Slide-Up Sheet */
+    .sheet-bg { position: fixed; inset: 0; background: rgba(4,7,14,.74); z-index: 80; display: none; align-items: flex-end; justify-content: center; }
+    .sheet-bg.open { display: flex; }
+    .sheet {
+      width: 100%; max-width: 560px; background: var(--bg2); border-top: 1px solid var(--cyan);
+      border-radius: 16px 16px 0 0; padding: 14px 14px calc(18px + env(safe-area-inset-bottom));
+    }
+
+    /* Main Column & Topbar */
+    .main { flex: 1; margin-left: var(--rail); display: flex; flex-direction: column; min-width: 0; width: 100%; }
+    .topbar {
+      position: sticky; top: 0; z-index: 40; min-height: var(--hdr);
+      background: var(--bg2); border-bottom: 1px solid var(--border);
+      padding: 6px 12px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+    }
+    .bar-grp { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; }
+
+    /* Pills, Badges & Buttons */
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border-radius: 8px;
+      background: var(--card); border: 1px solid var(--border); font-family: var(--mono); font-size: 11px; color: var(--text);
+    }
+    .pill-lbl { color: var(--muted); font-size: 9px; text-transform: uppercase; letter-spacing: .04em; }
+    .p-cyan { background: var(--cyan-bg); border-color: var(--cyan); color: var(--cyan); }
+    .p-em { background: var(--emerald-bg); border-color: var(--emerald); color: var(--emerald); }
+    .p-am { background: var(--amber-bg); border-color: var(--amber); color: var(--amber); }
+    .p-rs { background: var(--rose-bg); border-color: var(--rose); color: var(--rose); }
+    .p-vi { background: var(--violet-bg); border-color: var(--violet); color: var(--violet); }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      min-height: 38px; padding: 7px 11px; border-radius: 8px; border: 1px solid var(--border2);
+      background: var(--card2); color: var(--strong); font-family: var(--mono); font-size: 11.5px;
+      font-weight: 700; cursor: pointer; transition: .12s; white-space: nowrap;
+    }
+    .btn:hover { border-color: var(--cyan); }
+    .btn-cyan { background: var(--cyan); color: #041320; border-color: var(--cyan); }
+    .btn-em { background: var(--emerald); color: #031910; border-color: var(--emerald); }
+    .btn-am { background: var(--amber); color: #1c1100; border-color: var(--amber); }
+    .btn-rs { background: var(--rose); color: #ffffff; border-color: var(--rose); }
+    .btn-vi { background: var(--violet); color: #120826; border-color: var(--violet); }
+    .btn-sm { min-height: 32px; padding: 4px 8px; font-size: 10.5px; }
+
+    .input, .select, .textarea {
+      width: 100%; min-height: 38px; background: var(--input); border: 1px solid var(--border2); border-radius: 8px;
+      padding: 7px 10px; color: var(--strong); font-family: var(--sans); font-size: 13px; outline: none;
+    }
+    .input:focus, .select:focus, .textarea:focus { border-color: var(--cyan); }
+    .sel-sm { width: auto; min-height: 30px; padding: 3px 7px; font-family: var(--mono); font-size: 11px; }
+
+    /* Workspace & Grid */
+    .ws { padding: 14px; max-width: 1440px; width: 100%; margin: 0 auto; flex: 1; }
+    .tab { display: none; }
+    .tab.active { display: block; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; min-width: 0; }
+    .card-hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+    .ctitle { font-family: var(--mono); font-size: 11px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; color: var(--cyan); }
+    .grid { display: grid; gap: 12px; }
+    .g2 { grid-template-columns: repeat(2, minmax(0,1fr)); }
+    .g3 { grid-template-columns: repeat(3, minmax(0,1fr)); }
+    .g4 { grid-template-columns: repeat(4, minmax(0,1fr)); }
+    .g5 { grid-template-columns: repeat(5, minmax(0,1fr)); }
+    .g12 { grid-template-columns: repeat(12, minmax(0,1fr)); }
+    .c4 { grid-column: span 4; } .c5 { grid-column: span 5; } .c6 { grid-column: span 6; } .c7 { grid-column: span 7; } .c8 { grid-column: span 8; }
+    .flex { display: flex; } .fwrap { flex-wrap: wrap; } .aic { align-items: center; } .jcb { justify-content: space-between; }
+    .g6 { gap: 6px; } .g8 { gap: 8px; } .mb12 { margin-bottom: 12px; } .mt12 { margin-top: 12px; }
+
+    .pbar { width: 100%; height: 7px; border-radius: 99px; background: var(--card2); overflow: hidden; }
+    .pfill { height: 100%; border-radius: 99px; transition: width .25s ease; }
+
+    /* Loop Steps, Circadian, Timer & Switches */
+    .loop-step {
+      padding: 10px 8px; border-radius: 10px; border: 1px solid var(--border); background: var(--input);
+      text-align: center; cursor: pointer; transition: .15s;
+    }
+    .loop-step.done { border-color: var(--emerald); background: var(--emerald-bg); }
+    .loop-step-n { font-family: var(--mono); font-size: 10px; font-weight: 800; color: var(--cyan); }
+    .loop-step.done .loop-step-n { color: var(--emerald); }
+
+    .breach { display: none; background: var(--rose-bg); border: 1px solid var(--rose); color: var(--strong); padding: 10px 12px; border-radius: 10px; margin-bottom: 12px; align-items: center; justify-content: space-between; gap: 8px; font-family: var(--mono); font-size: 11.5px; }
+    .breach.show { display: flex; flex-wrap: wrap; }
+
+    .c-row { padding: 9px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--input); display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; }
+    .c-row.live { border-color: var(--cyan); background: var(--cyan-bg); box-shadow: inset 3px 0 0 var(--cyan); }
+    .c-row.done { border-color: var(--emerald); background: var(--emerald-bg); }
+
+    .tmr-box { background: var(--input); border: 1px solid var(--border); border-radius: 10px; padding: 14px 10px; text-align: center; margin: 10px 0; }
+    .tmr-num { font-family: var(--mono); font-size: 36px; font-weight: 800; color: var(--strong); }
+    .switch { width: 46px; height: 26px; border-radius: 99px; background: var(--border2); border: none; position: relative; cursor: pointer; flex-shrink: 0; }
+    .switch.on { background: var(--rose); }
+    .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: .18s; }
+    .switch.on::after { transform: translateX(20px); }
+
+    /* Flashcards & Drawers */
+    .fc-box { min-height: 200px; border-radius: 12px; border: 1px solid var(--cyan); background: var(--input); padding: 22px 16px; display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; cursor: pointer; position: relative; }
+    .drawer {
+      position: fixed; top: 0; right: 0; bottom: 0; width: 430px; max-width: 100vw;
+      background: var(--bg2); border-left: 1px solid var(--cyan); z-index: 70;
+      transform: translateX(105%); transition: transform .2s ease; display: flex; flex-direction: column;
+      box-shadow: -10px 0 32px rgba(0,0,0,.55);
+    }
+    .drawer.open { transform: translateX(0); }
+    .d-hdr { padding: 10px 12px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .d-body { flex: 1; overflow-y: auto; padding: 12px; padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+
+    /* Tables, Modals & Toast */
+    .tbl-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; min-width: 480px; }
+    th { text-align: left; padding: 7px 6px; font-family: var(--mono); font-size: 10px; color: var(--muted); text-transform: uppercase; border-bottom: 1px solid var(--border); }
+    td { padding: 7px 6px; border-bottom: 1px solid var(--border); }
+    .modal-bg { position: fixed; inset: 0; background: rgba(4,7,14,.8); z-index: 85; display: none; align-items: center; justify-content: center; padding: 12px; }
+    .modal-bg.open { display: flex; }
+    .modal { background: var(--card); border: 1px solid var(--border2); border-radius: 13px; width: 100%; max-width: 520px; max-height: 90dvh; overflow-y: auto; padding: 16px; }
+    .toast { position: fixed; bottom: calc(74px + env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); background: var(--card2); border: 1px solid var(--cyan); color: var(--strong); padding: 9px 14px; border-radius: 9px; font-family: var(--mono); font-size: 12px; z-index: 95; display: none; max-width: 92vw; text-align: center; }
+    .toast.show { display: block; }
+
+    /* Responsive Breakpoints */
+    @media (max-width: 959px) {
+      .rail { display: none; }
+      .bnav { display: block; }
+      .main { margin-left: 0; padding-bottom: calc(var(--bnav) + env(safe-area-inset-bottom) + 10px); }
+      .ws { padding: 10px; }
+      .g12 > * { grid-column: span 12 !important; }
+      .g5 { grid-template-columns: repeat(2, minmax(0,1fr)); }
+      .g3, .g4 { grid-template-columns: repeat(2, minmax(0,1fr)); }
+      .btn { min-height: 44px; }
+      .btn-sm { min-height: 38px; }
+      .input, .select { min-height: 44px; }
+      .kbd { display: none; }
+    }
+    @media (max-width: 560px) {
+      .g2, .g3, .g4 { grid-template-columns: 1fr; }
+      .tmr-num { font-size: 32px; }
+      .topbar { padding: 6px 8px; }
+      .pill { font-size: 10px; padding: 3px 6px; }
+    }
+  </style>
+</head>
+<body>
+<div class="shell">
+  <!-- DESKTOP LEFT SIDEBAR -->
+  <aside class="rail">
+    <div class="rail-brand">
+      <div class="dot"></div>
+      <div>
+        <div class="mono" style="font-size:12.5px;font-weight:800;color:var(--strong);">CBSE 10 // APEX OS</div>
+        <div class="mono" style="font-size:9.5px;color:var(--emerald);">BOARD 95%+ EDITION 2027</div>
+      </div>
+    </div>
+    <nav class="rail-nav">
+      <button class="nav-btn" data-t="exec" onclick="goTab('exec')"><span>⚡ 1. Today's Engine</span><span class="kbd">1</span></button>
+      <button class="nav-btn" data-t="road" onclick="goTab('road')"><span>🗺 2. 71-Day War-Plan</span><span class="kbd">2</span></button>
+      <button class="nav-btn" data-t="syl" onclick="goTab('syl')"><span>🎯 3. 6-Subject Syllabus</span><span class="kbd">3</span></button>
+      <button class="nav-btn" data-t="cbq" onclick="goTab('cbq')"><span>📝 4. CBQ &amp; 3-Hr Exam</span><span class="kbd">4</span></button>
+      <button class="nav-btn" data-t="err" onclick="goTab('err')"><span>🔥 5. 4-Tag Mistake Vault</span><span class="kbd">5</span></button>
+      <button class="nav-btn" data-t="recall" onclick="goTab('recall')"><span>⚛ 6. Flashcards &amp; Blurt</span><span class="kbd">6</span></button>
+      <button class="nav-btn" data-t="mock" onclick="goTab('mock')"><span>📈 7. Paper Analytics</span><span class="kbd">7</span></button>
+      <button class="nav-btn active" data-t="vault" onclick="goTab('vault')"><span>🛡 8. Hosting &amp; Logistics</span><span class="kbd">8</span></button>
+    </nav>
+    <div class="rail-foot">
+      <div>CBSE 2027 • FEB 16 – MAR 8</div>
+      <div>SHIFT: 10:30 AM – 1:30 PM IST</div>
+      <div style="color:var(--cyan);margin-top:3px;">1-8 Tabs • F Vault • P 95% Sim • A Audio</div>
+    </div>
+  </aside>
+
+  <!-- MOBILE BOTTOM NAV -->
+  <nav class="bnav" aria-label="Mobile Navigation">
+    <div class="bnav-inner">
+      <button class="bnav-btn" data-t="exec" onclick="goTab('exec')"><span class="bnav-ico">⚡</span><span>Today</span></button>
+      <button class="bnav-btn" data-t="road" onclick="goTab('road')"><span class="bnav-ico">🗺</span><span>71-Day</span></button>
+      <button class="bnav-btn" data-t="syl" onclick="goTab('syl')"><span class="bnav-ico">🎯</span><span>Syllabus</span></button>
+      <button class="bnav-btn" data-t="cbq" onclick="goTab('cbq')"><span class="bnav-ico">📝</span><span>CBQ/3h</span></button>
+      <button class="bnav-btn active" id="bnav-more" onclick="openSheet()"><span class="bnav-ico">☰</span><span>More</span></button>
+    </div>
+  </nav>
+
+  <!-- MOBILE SLIDE-UP MORE SHEET -->
+  <div class="sheet-bg" id="more-sheet" onclick="if(event.target===this)closeSheet()">
+    <div class="sheet">
+      <div class="flex jcb aic mb12">
+        <span class="ctitle">ALL 8 BOARD COMMAND MODULES</span>
+        <button class="btn btn-sm" onclick="closeSheet()">×</button>
+      </div>
+      <div class="grid g2" style="gap:8px;">
+        <button class="btn" onclick="goTab('exec');closeSheet()">⚡ 1. Today's Engine</button>
+        <button class="btn" onclick="goTab('road');closeSheet()">🗺 2. 71-Day War-Plan</button>
+        <button class="btn" onclick="goTab('syl');closeSheet()">🎯 3. 6-Subject Syllabus</button>
+        <button class="btn" onclick="goTab('cbq');closeSheet()">📝 4. CBQ &amp; 3-Hr Exam</button>
+        <button class="btn p-rs" onclick="goTab('err');closeSheet()">🔥 5. 4-Tag Mistake Vault</button>
+        <button class="btn p-am" onclick="goTab('recall');closeSheet()">⚛ 6. Flashcards &amp; Blurt</button>
+        <button class="btn p-em" onclick="goTab('mock');closeSheet()">📈 7. Paper Analytics</button>
+        <button class="btn p-cyan" onclick="goTab('vault');closeSheet()">🛡 8. Hosting &amp; Logistics</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MAIN COLUMN -->
+  <div class="main">
+    <header class="topbar">
+      <div class="bar-grp">
+        <div class="pill p-am">
+          <select id="cd-sel" class="select sel-sm" style="background:transparent;border:none;color:var(--amber);font-weight:800;padding:0;min-height:22px;" onchange="S.cdTarget=this.value;save();tickClocks()">
+            <option value="start" style="background:var(--card);color:var(--strong);">BOARDS (Feb 16)</option>
+            <option value="math" style="background:var(--card);color:var(--strong);">Maths (Feb 17)</option>
+            <option value="sci" style="background:var(--card);color:var(--strong);">Science (Feb 22)</option>
+            <option value="it" style="background:var(--card);color:var(--strong);">IT 402 (Feb 24)</option>
+            <option value="eng" style="background:var(--card);color:var(--strong);">English (Feb 26)</option>
+            <option value="odia" style="background:var(--card);color:var(--strong);">Odia (Feb 27)</option>
+            <option value="sst" style="background:var(--card);color:var(--strong);">SST (Mar 8)</option>
+          </select>
+          <span class="mono" id="hdr-cd" style="font-weight:800;">49d 21h 30m</span>
+        </div>
+        <div class="pill">
+          <span class="pill-lbl">DAY</span>
+          <select id="hdr-day" class="select sel-sm" style="background:transparent;border:none;color:var(--cyan);font-weight:800;padding:0;min-height:22px;" onchange="setActiveDay(Number(this.value))"><option value="1" style="background:var(--card);color:var(--strong);">D1 (28 Dec)</option><option value="2" style="background:var(--card);color:var(--strong);">D2 (29 Dec)</option><option value="3" style="background:var(--card);color:var(--strong);">D3 (30 Dec)</option><option value="4" style="background:var(--card);color:var(--strong);">D4 (31 Dec)</option><option value="5" style="background:var(--card);color:var(--strong);">D5 (01 Jan)</option><option value="6" style="background:var(--card);color:var(--strong);">D6 (02 Jan)</option><option value="7" style="background:var(--card);color:var(--strong);">D7 (03 Jan)</option><option value="8" style="background:var(--card);color:var(--strong);">D8 (04 Jan)</option><option value="9" style="background:var(--card);color:var(--strong);">D9 (05 Jan)</option><option value="10" style="background:var(--card);color:var(--strong);">D10 (06 Jan)</option><option value="11" style="background:var(--card);color:var(--strong);">D11 (07 Jan)</option><option value="12" style="background:var(--card);color:var(--strong);">D12 (08 Jan)</option><option value="13" style="background:var(--card);color:var(--strong);">D13 (09 Jan)</option><option value="14" style="background:var(--card);color:var(--strong);">D14 (10 Jan)</option><option value="15" style="background:var(--card);color:var(--strong);">D15 (11 Jan)</option><option value="16" style="background:var(--card);color:var(--strong);">D16 (12 Jan)</option><option value="17" style="background:var(--card);color:var(--strong);">D17 (13 Jan)</option><option value="18" style="background:var(--card);color:var(--strong);">D18 (14 Jan)</option><option value="19" style="background:var(--card);color:var(--strong);">D19 (15 Jan)</option><option value="20" style="background:var(--card);color:var(--strong);">D20 (16 Jan)</option><option value="21" style="background:var(--card);color:var(--strong);">D21 (17 Jan)</option><option value="22" style="background:var(--card);color:var(--strong);">D22 (18 Jan)</option><option value="23" style="background:var(--card);color:var(--strong);">D23 (19 Jan)</option><option value="24" style="background:var(--card);color:var(--strong);">D24 (20 Jan)</option><option value="25" style="background:var(--card);color:var(--strong);">D25 (21 Jan)</option><option value="26" style="background:var(--card);color:var(--strong);">D26 (22 Jan)</option><option value="27" style="background:var(--card);color:var(--strong);">D27 (23 Jan)</option><option value="28" style="background:var(--card);color:var(--strong);">D28 (24 Jan)</option><option value="29" style="background:var(--card);color:var(--strong);">D29 (25 Jan)</option><option value="30" style="background:var(--card);color:var(--strong);">D30 (26 Jan)</option><option value="31" style="background:var(--card);color:var(--strong);">D31 (27 Jan)</option><option value="32" style="background:var(--card);color:var(--strong);">D32 (28 Jan)</option><option value="33" style="background:var(--card);color:var(--strong);">D33 (29 Jan)</option><option value="34" style="background:var(--card);color:var(--strong);">D34 (30 Jan)</option><option value="35" style="background:var(--card);color:var(--strong);">D35 (31 Jan)</option><option value="36" style="background:var(--card);color:var(--strong);">D36 (01 Feb)</option><option value="37" style="background:var(--card);color:var(--strong);">D37 (02 Feb)</option><option value="38" style="background:var(--card);color:var(--strong);">D38 (03 Feb)</option><option value="39" style="background:var(--card);color:var(--strong);">D39 (04 Feb)</option><option value="40" style="background:var(--card);color:var(--strong);">D40 (05 Feb)</option><option value="41" style="background:var(--card);color:var(--strong);">D41 (06 Feb)</option><option value="42" style="background:var(--card);color:var(--strong);">D42 (07 Feb)</option><option value="43" style="background:var(--card);color:var(--strong);">D43 (08 Feb)</option><option value="44" style="background:var(--card);color:var(--strong);">D44 (09 Feb)</option><option value="45" style="background:var(--card);color:var(--strong);">D45 (10 Feb)</option><option value="46" style="background:var(--card);color:var(--strong);">D46 (11 Feb)</option><option value="47" style="background:var(--card);color:var(--strong);">D47 (12 Feb)</option><option value="48" style="background:var(--card);color:var(--strong);">D48 (13 Feb)</option><option value="49" style="background:var(--card);color:var(--strong);">D49 (14 Feb)</option><option value="50" style="background:var(--card);color:var(--strong);">D50 (15 Feb)</option><option value="51" style="background:var(--card);color:var(--strong);">D51 (16 Feb)</option><option value="52" style="background:var(--card);color:var(--strong);">D52 (17 Feb)</option><option value="53" style="background:var(--card);color:var(--strong);">D53 (18 Feb)</option><option value="54" style="background:var(--card);color:var(--strong);">D54 (19 Feb)</option><option value="55" style="background:var(--card);color:var(--strong);">D55 (20 Feb)</option><option value="56" style="background:var(--card);color:var(--strong);">D56 (21 Feb)</option><option value="57" style="background:var(--card);color:var(--strong);">D57 (22 Feb)</option><option value="58" style="background:var(--card);color:var(--strong);">D58 (23 Feb)</option><option value="59" style="background:var(--card);color:var(--strong);">D59 (24 Feb)</option><option value="60" style="background:var(--card);color:var(--strong);">D60 (25 Feb)</option><option value="61" style="background:var(--card);color:var(--strong);">D61 (26 Feb)</option><option value="62" style="background:var(--card);color:var(--strong);">D62 (27 Feb)</option><option value="63" style="background:var(--card);color:var(--strong);">D63 (28 Feb)</option><option value="64" style="background:var(--card);color:var(--strong);">D64 (01 Mar)</option><option value="65" style="background:var(--card);color:var(--strong);">D65 (02 Mar)</option><option value="66" style="background:var(--card);color:var(--strong);">D66 (03 Mar)</option><option value="67" style="background:var(--card);color:var(--strong);">D67 (04 Mar)</option><option value="68" style="background:var(--card);color:var(--strong);">D68 (05 Mar)</option><option value="69" style="background:var(--card);color:var(--strong);">D69 (06 Mar)</option><option value="70" style="background:var(--card);color:var(--strong);">D70 (07 Mar)</option><option value="71" style="background:var(--card);color:var(--strong);">D71 (08 Mar)</option></select>
+          <button class="btn btn-sm" style="min-height:22px;padding:1px 6px;font-size:10px;" onclick="addCustomDay()" title="Add Custom Day">+Day</button>
+        </div>
+        <div class="pill p-em"><span class="pill-lbl">95+ READY</span><span class="mono" id="hdr-ready" style="font-weight:800;">10%</span></div>
+        <div class="pill"><span class="pill-lbl">DISC</span><span class="mono" id="hdr-disc" style="font-weight:800;color:var(--emerald);">100</span></div>
+        <span class="pill p-em" id="hdr-store">Saved</span>
+      </div>
+      <div class="bar-grp">
+        <button class="btn btn-sm btn-em" id="hdr-inst-btn" style="display:none;" onclick="triggerPWAInstall()">⚡ Install App</button>
+        <button class="btn btn-sm p-cyan" onclick="toggleDrawer('form')">📚 Vault <span class="kbd">F</span></button>
+        <button class="btn btn-sm p-em" onclick="toggleDrawer('sim')">🎯 95% Sim <span class="kbd">P</span></button>
+        <button class="btn btn-sm" onclick="toggleDrawer('audio')" id="hdr-aud-btn">🎧 Audio <span class="kbd">A</span></button>
+        <button class="btn btn-sm" onclick="toggleTheme()" id="hdr-thm" title="Dark/Light Theme">☼</button>
+      </div>
+    </header>
+
+    <main class="ws">
+      <div class="breach" id="breach-bar">
+        <div><strong>⚠ STRICT-LOCK BREACH:</strong> Tab switched or window lost focus during active study! (-5 Discipline)</div>
+        <button class="btn btn-rs btn-sm" onclick="document.getElementById('breach-bar').classList.remove('show')">OK</button>
+      </div>
+
+      <!-- ==================== MODULE 1: TODAY'S EXECUTION ENGINE ==================== -->
+      <section id="tab-exec" class="tab">
+        <div id="odia-banner" class="card mb12" style="background:var(--rose-bg);border-color:var(--rose);padding:10px 12px;font-size:12px;">
+          <strong class="mono" style="color:var(--rose);">⚠ ZERO-DAY GAP ALERT (ODIA 013):</strong> English is Fri Feb 26 &amp; Odia is Sat Feb 27 (0 days gap!). Pre-finish 100% of Odia Sahitya Sindhu, Byakarana &amp; IT 402 before <strong>Feb 10</strong>.
+        </div>
+
+        <!-- 5-Step Level-1-to-95+ Daily Loop -->
+        <div class="card mb12">
+          <div class="card-hdr">
+            <div>
+              <span class="ctitle">5-STEP LEVEL-1 TO 95%+ DAILY LOOP</span>
+              <span class="mono" id="ex-date" style="font-size:11px;color:var(--dim);margin-left:8px;">DAY 2 / 71 • 29 Dec 2026 • PHASE 1</span>
+              <span class="pill p-em" id="ex-locked" style="display:none;margin-left:6px;">DAY LOCKED ✓</span>
+            </div>
+            <div class="mono" id="loop-pct" style="font-size:11.5px;color:var(--emerald);font-weight:800;">0 / 5 STEPS</div>
+          </div>
+          <div style="font-size:15.5px;font-weight:800;color:var(--strong);margin-bottom:2px;" id="ex-title">Science + IT — Chemical Reactions &amp; Acids/Bases + IT Writer Styles</div>
+          <div style="font-size:12px;color:var(--dim);margin-bottom:10px;" id="ex-sub">Non-Negotiable Output: Balance 20 equations + Writer menus</div>
+          <div class="grid g5" id="loop-bar" style="gap:8px;">
+    <div class="loop-step " onclick="S.days[S.activeDay].loop[0]=!S.days[S.activeDay].loop[0];save();renderExec()">
+      <div class="loop-step-n">1. NCERT ACTIVE </div>
+      <div style="font-size:10.5px;color:var(--dim);margin-top:2px;">Text, Boxes &amp; Activities</div>
+    </div>
+    <div class="loop-step " onclick="S.days[S.activeDay].loop[1]=!S.days[S.activeDay].loop[1];save();renderExec()">
+      <div class="loop-step-n">2. EXAMPLES + EX </div>
+      <div style="font-size:10.5px;color:var(--dim);margin-top:2px;">Solved + Back Exercises</div>
+    </div>
+    <div class="loop-step " onclick="S.days[S.activeDay].loop[2]=!S.days[S.activeDay].loop[2];save();renderExec()">
+      <div class="loop-step-n">3. CBQ &amp; PYQ </div>
+      <div style="font-size:10.5px;color:var(--dim);margin-top:2px;">50% Competency &amp; Case</div>
+    </div>
+    <div class="loop-step " onclick="S.days[S.activeDay].loop[3]=!S.days[S.activeDay].loop[3];save();renderExec()">
+      <div class="loop-step-n">4. WRITTEN AUDIT </div>
+      <div style="font-size:10.5px;color:var(--dim);margin-top:2px;">Timed Steps &amp; Keywords</div>
+    </div>
+    <div class="loop-step " onclick="S.days[S.activeDay].loop[4]=!S.days[S.activeDay].loop[4];save();renderExec()">
+      <div class="loop-step-n">5. VAULT &amp; SLEEP </div>
+      <div style="font-size:10.5px;color:var(--dim);margin-top:2px;">Mistakes + 8h Sleep</div>
+    </div></div>
+        </div>
+
+        <!-- Timer + Circadian Radar -->
+        <div class="grid g12 mb12">
+          <div class="card c5">
+            <div class="card-hdr">
+              <span class="ctitle">STRICT FOCUS TIMER</span>
+              <div class="flex aic g6">
+                <span class="mono" style="font-size:10px;color:var(--dim);">LOCK</span>
+                <button id="strict-sw" class="switch on" onclick="toggleStrict()" aria-label="Strict Lock"></button>
+              </div>
+            </div>
+            <div class="tmr-box">
+              <div class="tmr-num" id="tmr-disp">00:45:00</div>
+              <div class="mono" id="tmr-st" style="font-size:10.5px;color:var(--muted);margin-top:4px;">STANDBY • TAB SWITCH / BLUR = -5 STRIKE</div>
+            </div>
+            <div class="flex fwrap g6 mb12">
+              <button class="btn btn-sm" onclick="tmrSet(25)">25m</button>
+              <button class="btn btn-sm" onclick="tmrSet(45)">45m</button>
+              <button class="btn btn-sm" onclick="tmrSet(60)">60m</button>
+              <button class="btn btn-sm p-em" onclick="tmrSet(180)">180m Board</button>
+              <input type="number" id="tmr-cust" class="input mono" style="width:68px;min-height:32px;padding:4px 6px;font-size:11px;" placeholder="Min" onchange="if(this.value&gt;0)tmrSet(Number(this.value))">
+              <button class="btn btn-sm" onclick="tmrReset()">Reset</button>
+            </div>
+            <div class="grid g2" style="gap:8px;">
+              <button class="btn btn-cyan" id="btn-ts" onclick="tmrStart()">▶ START</button>
+              <button class="btn btn-am" id="btn-tp" style="display:none;" onclick="tmrPause()">❚❚ PAUSE</button>
+              <button class="btn btn-em" onclick="tmrDone()">LOG BLOCK ✓</button>
+            </div>
+          </div>
+
+          <div class="card c7">
+            <div class="card-hdr">
+              <div>
+                <span class="ctitle">LIVE CIRCADIAN RADAR</span>
+                <span class="mono" id="live-clk" style="font-size:11px;color:var(--cyan);font-weight:800;margin-left:8px;">12:59</span>
+              </div>
+              <div class="flex g6">
+                <button class="btn btn-sm" id="sch-btn" onclick="setSchedMode('school')">School Day</button>
+                <button class="btn btn-cyan btn-sm" id="hol-btn" onclick="setSchedMode('leave')">Study Leave (10:30 Exam-Sync)</button>
+              </div>
+            </div>
+            <div class="grid" style="gap:6px;" id="circ-list"><div class="c-row " onclick="tmrSet(150);toast('Timer set to 150m')">
+      <div><div class="mono" style="font-size:10px;font-weight:800;color:var(--amber);">07:00–09:30 </div>
+      <div style="font-size:12px;font-weight:700;">Block 1: NCERT Deep Read + Solved Examples</div></div>
+      <button class="btn btn-sm " style="min-height:28px;" onclick="event.stopPropagation();S.days[S.activeDay].cDone[0]=!S.days[S.activeDay].cDone[0];save();renderExec()">Done</button>
+    </div><div class="c-row live" onclick="tmrSet(195);toast('Timer set to 195m')">
+      <div><div class="mono" style="font-size:10px;font-weight:800;color:var(--cyan);">10:15–13:30 • LIVE</div>
+      <div style="font-size:12px;font-weight:700;">BOARD EXAM SYNC (10:15 Read + 10:30–1:30 Full Paper/Writing)</div></div>
+      <button class="btn btn-sm " style="min-height:28px;" onclick="event.stopPropagation();S.days[S.activeDay].cDone[1]=!S.days[S.activeDay].cDone[1];save();renderExec()">Done</button>
+    </div><div class="c-row " onclick="tmrSet(90);toast('Timer set to 90m')">
+      <div><div class="mono" style="font-size:10px;font-weight:800;color:var(--amber);">13:30–15:00 </div>
+      <div style="font-size:12px;font-weight:700;">Lunch, Rest &amp; 20m Power Nap</div></div>
+      <button class="btn btn-sm " style="min-height:28px;" onclick="event.stopPropagation();S.days[S.activeDay].cDone[2]=!S.days[S.activeDay].cDone[2];save();renderExec()">Done</button>
+    </div><div class="c-row " onclick="tmrSet(150);toast('Timer set to 150m')">
+      <div><div class="mono" style="font-size:10px;font-weight:800;color:var(--amber);">15:00–17:30 </div>
+      <div style="font-size:12px;font-weight:700;">Block 3: Marking-Scheme Audit + Mistake Vault</div></div>
+      <button class="btn btn-sm " style="min-height:28px;" onclick="event.stopPropagation();S.days[S.activeDay].cDone[3]=!S.days[S.activeDay].cDone[3];save();renderExec()">Done</button>
+    </div><div class="c-row " onclick="tmrSet(120);toast('Timer set to 120m')">
+      <div><div class="mono" style="font-size:10px;font-weight:800;color:var(--amber);">18:00–20:00 </div>
+      <div style="font-size:12px;font-weight:700;">Block 4: Odia / IT 402 / SST Map &amp; CBQ Drills</div></div>
+      <button class="btn btn-sm " style="min-height:28px;" onclick="event.stopPropagation();S.days[S.activeDay].cDone[4]=!S.days[S.activeDay].cDone[4];save();renderExec()">Done</button>
+    </div><div class="c-row " onclick="tmrSet(60);toast('Timer set to 60m')">
+      <div><div class="mono" style="font-size:10px;font-weight:800;color:var(--amber);">20:45–21:45 </div>
+      <div style="font-size:12px;font-weight:700;">10m Blank-Sheet Blurt + Formula Vault Sweep</div></div>
+      <button class="btn btn-sm " style="min-height:28px;" onclick="event.stopPropagation();S.days[S.activeDay].cDone[5]=!S.days[S.activeDay].cDone[5];save();renderExec()">Done</button>
+    </div><div class="c-row " onclick="tmrSet(480);toast('Timer set to 480m')">
+      <div><div class="mono" style="font-size:10px;font-weight:800;color:var(--amber);">22:30–06:30 </div>
+      <div style="font-size:12px;font-weight:700;">Mandatory 8 Hr Sleep Lock</div></div>
+      <button class="btn btn-sm " style="min-height:28px;" onclick="event.stopPropagation();S.days[S.activeDay].cDone[6]=!S.days[S.activeDay].cDone[6];save();renderExec()">Done</button>
+    </div></div>
+          </div>
+        </div>
+
+        <!-- Anti-Delusion Gatekeeper & Daily Metrics -->
+        <div class="grid g12">
+          <div class="card c6">
+            <div class="card-hdr"><span class="ctitle" style="color:var(--amber);">ANTI-DELUSION GATEKEEPER (5 CHECKS)</span><span class="mono" id="gate-cnt" style="font-size:11px;color:var(--emerald);">0 / 5</span></div>
+            <div id="gate-list" class="grid" style="gap:6px;">
+    <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid var(--border);cursor:pointer;font-size:12px;">
+      <input type="checkbox" onchange="S.days[S.activeDay].gate[0]=!S.days[S.activeDay].gate[0];save();renderExec()" style="margin-top:2px;accent-color:var(--emerald);">
+      <span>Read NCERT lines, shaded boxes &amp; activities (not passive video watching)</span>
+    </label>
+    <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid var(--border);cursor:pointer;font-size:12px;">
+      <input type="checkbox" onchange="S.days[S.activeDay].gate[1]=!S.days[S.activeDay].gate[1];save();renderExec()" style="margin-top:2px;accent-color:var(--emerald);">
+      <span>Practiced writing answers/steps on paper (not just mental reading)</span>
+    </label>
+    <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid var(--border);cursor:pointer;font-size:12px;">
+      <input type="checkbox" onchange="S.days[S.activeDay].gate[2]=!S.days[S.activeDay].gate[2];save();renderExec()" style="margin-top:2px;accent-color:var(--emerald);">
+      <span>Solved at least 5 Competency / Assertion-Reason / Case-Study Qs today</span>
+    </label>
+    <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid var(--border);cursor:pointer;font-size:12px;">
+      <input type="checkbox" onchange="S.days[S.activeDay].gate[3]=!S.days[S.activeDay].gate[3];save();renderExec()" style="margin-top:2px;accent-color:var(--emerald);">
+      <span>Logged every silly slip or lost step-mark into Module 5 Mistake Vault</span>
+    </label>
+    <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid var(--border);cursor:pointer;font-size:12px;">
+      <input type="checkbox" onchange="S.days[S.activeDay].gate[4]=!S.days[S.activeDay].gate[4];save();renderExec()" style="margin-top:2px;accent-color:var(--emerald);">
+      <span>Zero phone/social distractions during active focus blocks</span>
+    </label></div>
+          </div>
+          <div class="card c6">
+            <div class="card-hdr"><span class="ctitle" style="color:var(--emerald);">DAILY METRICS &amp; BURNOUT GUARD</span><button class="btn btn-em btn-sm" onclick="lockDay()">LOCK DAY →</button></div>
+            <div class="grid g2 mb12" style="gap:8px;">
+              <div><label class="mono" style="font-size:10px;color:var(--dim);">ACTIVE STUDY (HRS)</label><input type="number" step="0.5" min="0" max="18" id="dm-hrs" class="input mono" placeholder="6.5" oninput="saveMetrics()"></div>
+              <div><label class="mono" style="font-size:10px;color:var(--dim);">QUESTIONS WRITTEN</label><input type="number" min="0" id="dm-qs" class="input mono" placeholder="25" oninput="saveMetrics()"></div>
+              <div><label class="mono" style="font-size:10px;color:var(--dim);">SAMPLE / PYQ SETS</label><input type="number" min="0" id="dm-sets" class="input mono" placeholder="1" oninput="saveMetrics()"></div>
+              <div><label class="mono" style="font-size:10px;color:var(--dim);">SLEEP (HRS)</label><input type="number" step="0.5" min="0" max="14" id="dm-slp" class="input mono" placeholder="8.0" oninput="saveMetrics()"></div>
+            </div>
+            <div id="metric-warn" style="display:none;padding:9px;border-radius:8px;background:var(--rose-bg);border:1px solid var(--rose);font-size:11.5px;line-height:1.45;"><strong>⚠ SMART GUARD:</strong> </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== MODULE 2: 71-DAY MASTER WAR-PLAN ==================== -->
+      <section id="tab-road" class="tab">
+        <div class="flex fwrap aic jcb g8 mb12">
+          <div class="flex fwrap g6" id="ph-bar">
+            <button class="btn btn-cyan btn-sm" onclick="setPh('ALL',this)">All (71)</button>
+            <button class="btn btn-sm" onclick="setPh(1,this)">P1: NCERT Core (1–20)</button>
+            <button class="btn btn-sm" onclick="setPh(2,this)">P2: CBQ &amp; PYQ (21–35)</button>
+            <button class="btn btn-sm" onclick="setPh(3,this)">P3: 3-Hr SQP (36–45)</button>
+            <button class="btn btn-sm" onclick="setPh(4,this)">P4: Maths Launch (46–50)</button>
+            <button class="btn btn-sm" onclick="setPh(5,this)">P5: Live Boards (51–71)</button>
+          </div>
+          <span class="mono" id="rm-stat" style="font-size:11.5px;color:var(--emerald);"></span>
+        </div>
+        <div class="pbar mb12"><div id="rm-pfill" class="pfill" style="width:0%;background:linear-gradient(90deg,var(--cyan),var(--emerald));"></div></div>
+        <div class="grid g3 mb12" style="gap:8px;">
+          <div class="card" style="padding:10px;border-color:var(--rose);background:var(--rose-bg);font-size:11.5px;"><strong class="mono" style="color:var(--rose);">ODIA ZERO-DAY GAP:</strong> Pre-finish Odia &amp; IT 402 before Feb 10. On Feb 26 evening, do only a 3-hr rapid Chhanda/Grammar/Summary scan.</div>
+          <div class="card" style="padding:10px;border-color:var(--cyan);background:var(--cyan-bg);font-size:11.5px;"><strong class="mono" style="color:var(--cyan);">SCIENCE 4-DAY GAP (Feb 18–21):</strong> Day 1 Chem + Equations, Day 2 Bio + Diagrams, Day 3 Physics + Numericals, Day 4 2 Full SQPs.</div>
+          <div class="card" style="padding:10px;border-color:var(--emerald);background:var(--emerald-bg);font-size:11.5px;"><strong class="mono" style="color:var(--emerald);">SST 8-DAY MEGA GAP (Feb 28–Mar 7):</strong> 2 days History, 2 days Geo + 5M Maps, 1.5 days Civics, 1.5 days Eco, 1 day 2 Full SQPs = 100/100.</div>
+        </div>
+        <div class="grid g3" id="rm-grid"></div>
+      </section>
+
+      <!-- ==================== MODULE 3: 6-SUBJECT SYLLABUS & NCERT MATRIX ==================== -->
+      <section id="tab-syl" class="tab">
+        <div class="card mb12" id="triage-box" style="border-color:var(--rose);background:var(--rose-bg);">
+          <div class="card-hdr" style="margin-bottom:6px;">
+            <span class="ctitle" style="color:var(--rose);">URGENT LEFTOVER / WEAK TRIAGE QUEUE (AUTO-SORTED TIER S → A → B)</span>
+            <span class="mono" id="triage-cnt" style="font-size:11px;color:var(--strong);">0 Leftover</span>
+          </div>
+          <div id="triage-list" class="flex fwrap g6"></div>
+        </div>
+
+        <div class="flex fwrap aic jcb g8 mb12">
+          <div class="flex fwrap g6" id="syl-tabs"></div>
+          <span class="mono" id="syl-ov" style="font-size:11.5px;color:var(--emerald);"></span>
+        </div>
+
+        <div class="card mb12" id="syl-hdr-card"></div>
+        <div class="grid g2" id="syl-ch-grid"></div>
+      </section>
+
+      <!-- ==================== MODULE 4: COMPETENCY (50% CBQ) & 3-HR BOARD SIMULATOR ==================== -->
+      <section id="tab-cbq" class="tab">
+        <div class="flex fwrap aic jcb g8 mb12">
+          <div class="flex fwrap g6">
+            <button class="btn btn-cyan btn-sm" id="m4-btnA" onclick="setM4('cbq')">Mode A: 24-Q Competency &amp; A-R Bank</button>
+            <button class="btn btn-sm" id="m4-btnB" onclick="setM4('exam')">Mode B: Live 3-Hr Board Exam Simulator</button>
+          </div>
+          <span class="pill p-am mono">2026–27 PATTERN: 50% CBQ • 20% OBJ • 30% SA/LA</span>
+        </div>
+
+        <!-- Mode A: 24-Q Competency Bank -->
+        <div id="m4-cbq">
+          <div class="card mb12">
+            <div class="flex fwrap aic jcb g8">
+              <div class="flex fwrap aic g6">
+                <select id="cbq-sub-f" class="select sel-sm" onchange="cbqIdx=0;renderCBQ()">
+                  <option value="ALL">All 6 Subjects (24 Qs)</option>
+                  <option value="Maths">Maths Standard (041)</option>
+                  <option value="Science">Science (086)</option>
+                  <option value="SST">Social Science (087)</option>
+                  <option value="English">English (184)</option>
+                  <option value="IT">IT (402)</option>
+                  <option value="Odia">Odia (013)</option>
+                </select>
+                <span class="pill p-cyan mono" id="cbq-prog">1 / 24</span>
+              </div>
+              <div class="flex aic g6">
+                <span class="pill p-em mono" id="cbq-acc">Accuracy: --%</span>
+                <button class="btn btn-sm" onclick="cbqReset()">Reset Bank</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="flex fwrap aic jcb g6 mb12" style="padding-bottom:8px;border-bottom:1px solid var(--border);">
+              <div class="flex fwrap aic g6">
+                <span class="pill p-cyan" id="cbq-sub-b">SUBJECT</span>
+                <span class="pill p-vi" id="cbq-type-b">COMPETENCY</span>
+              </div>
+              <button class="btn btn-sm p-rs" onclick="cbqToVault()">+ Log to Mistake Vault</button>
+            </div>
+            <div id="cbq-q" style="font-size:14px;line-height:1.6;color:var(--strong);margin-bottom:12px;"></div>
+            <div id="cbq-opts" class="grid" style="gap:8px;margin-bottom:12px;"></div>
+            <div id="cbq-exp" style="display:none;padding:10px 12px;border-radius:9px;background:var(--emerald-bg);border:1px solid var(--emerald);font-size:12.5px;line-height:1.5;margin-bottom:12px;"></div>
+            <div class="flex jcb aic">
+              <button class="btn btn-sm" onclick="cbqStep(-1)">← Prev</button>
+              <button class="btn btn-cyan btn-sm" onclick="cbqStep(1)">Next →</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mode B: Live 3-Hr Board Exam Writing Simulator -->
+        <div id="m4-exam" style="display:none;">
+          <div class="grid g12">
+            <div class="card c7">
+              <div class="card-hdr">
+                <span class="ctitle">LIVE BOARD WRITING SIMULATOR (10:15 READING + 10:30 WRITING)</span>
+                <span class="pill p-am mono" id="exm-phase">READY</span>
+              </div>
+              <div class="flex fwrap aic g8 mb12">
+                <select id="exm-sub" class="select sel-sm" onchange="exmSubChange()">
+                  <option value="Maths">Maths Standard (041) — 180m / 80M</option>
+                  <option value="Science">Science (086) — 180m / 80M</option>
+                  <option value="SST">Social Science (087) — 180m / 80M</option>
+                  <option value="English">English (184) — 180m / 80M</option>
+                  <option value="Odia">Odia (013) — 180m / 80M</option>
+                  <option value="IT">IT (402) — 120m / 50M</option>
+                </select>
+                <button class="btn btn-am btn-sm" onclick="exmStartRead()">📖 Start 15m Reading</button>
+                <button class="btn btn-em btn-sm" id="exm-wbtn" onclick="exmToggleWrite()">✍ Start Writing</button>
+                <button class="btn btn-sm" onclick="exmReset()">Reset</button>
+              </div>
+              <div class="tmr-box">
+                <div class="tmr-num" id="exm-clk">03:00:00</div>
+                <div class="mono" id="exm-pace" style="font-size:11px;color:var(--cyan);margin-top:4px;">PACING: Sec A (25m) → B (25m) → C (35m) → D (45m) → E (35m) → Audit (15m)</div>
+              </div>
+              <div class="pbar mb12"><div id="exm-pb" class="pfill" style="width:0%;background:linear-gradient(90deg,var(--amber),var(--cyan),var(--emerald));"></div></div>
+              <div class="flex fwrap g6">
+                <input type="text" id="exm-pname" class="input" style="flex:1;min-width:160px;" placeholder="Paper Name (e.g., CBSE Official SQP 2027)">
+                <input type="number" id="exm-score" class="input mono" style="width:100px;" placeholder="Marks">
+                <button class="btn btn-cyan" onclick="exmSaveScore()">Save to Analytics →</button>
+              </div>
+            </div>
+
+            <div class="card c5">
+              <div class="card-hdr"><span class="ctitle" style="color:var(--emerald);">TOPPER PRESENTATION SELF-AUDIT</span><span class="mono" id="aud-sc" style="font-size:11px;color:var(--emerald);">0/6</span></div>
+              <div id="aud-list" class="grid" style="gap:7px;"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== MODULE 5: 4-TAG MISTAKE & SILLY-SLIP VAULT ==================== -->
+      <section id="tab-err" class="tab">
+        <div class="grid g12 mb12">
+          <div class="card c7">
+            <div class="card-hdr"><span class="ctitle">LOG MISTAKE / SILLY SLIP (MAX 280 CHARS)</span><span class="mono" id="err-chc" style="font-size:10px;color:var(--dim);">0 / 280</span></div>
+            <div class="grid g3 mb12" style="gap:8px;">
+              <select id="err-sub" class="select">
+                <option value="Maths">Maths Standard</option><option value="Science">Science</option>
+                <option value="SST">Social Science</option><option value="English">English</option>
+                <option value="Odia">Odia</option><option value="IT">IT (402)</option>
+              </select>
+              <select id="err-tag" class="select">
+                <option value="CON">[CON] NCERT / Concept</option>
+                <option value="STEP">[STEP] Step-Mark / Formula</option>
+                <option value="CBQ">[CBQ] Competency / A-R Trap</option>
+                <option value="PRES">[PRES] Presentation / Unit / Keyword</option>
+              </select>
+              <input type="text" id="err-ch" class="input" placeholder="Chapter / Question">
+            </div>
+            <textarea id="err-txt" class="textarea" rows="2" maxlength="280" placeholder="Exact mistake &amp; permanent fix..." oninput="document.getElementById('err-chc').textContent=this.value.length+' / 280'"></textarea>
+            <div class="flex jcb aic mt12">
+              <span class="mono" style="font-size:10px;color:var(--dim);">Spaced Rep: Day +1 → Day +3 → Day +7 Cold Rewrite</span>
+              <button class="btn btn-cyan" onclick="addErr()">+ LOG MISTAKE</button>
+            </div>
+          </div>
+
+          <div class="card c5">
+            <div class="card-hdr"><span class="ctitle">MARK-LEAK ANALYTICS</span></div>
+            <div id="err-bars" class="grid" style="gap:7px;margin-bottom:9px;"></div>
+            <div id="err-rx" class="mono" style="font-size:11px;padding:8px;border-radius:8px;background:var(--amber-bg);border:1px solid var(--amber);"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="flex fwrap aic jcb g8 mb12">
+            <div class="flex fwrap g6">
+              <select id="err-f-sub" class="select sel-sm" onchange="renderErr()">
+                <option value="ALL">All Subjects</option><option value="Maths">Maths</option><option value="Science">Science</option>
+                <option value="SST">SST</option><option value="English">English</option><option value="Odia">Odia</option><option value="IT">IT 402</option>
+              </select>
+              <select id="err-f-tag" class="select sel-sm" onchange="renderErr()">
+                <option value="ALL">All Tags</option><option value="CON">[CON]</option><option value="STEP">[STEP]</option><option value="CBQ">[CBQ]</option><option value="PRES">[PRES]</option>
+              </select>
+              <select id="err-f-due" class="select sel-sm" onchange="renderErr()">
+                <option value="ALL">All Status</option><option value="DUE">Due Today</option><option value="DONE">Mastered (3/3)</option>
+              </select>
+            </div>
+            <span class="mono" id="err-cnt" style="font-size:11px;color:var(--dim);">0</span>
+          </div>
+          <div id="err-list" class="grid" style="gap:8px;"></div>
+        </div>
+      </section>
+
+      <!-- ==================== MODULE 6: FLASHCARDS & 10-MIN BLANK-SHEET ARENA ==================== -->
+      <section id="tab-recall" class="tab">
+        <div class="grid g12">
+          <div class="card c7">
+            <div class="card-hdr">
+              <span class="ctitle">ACTIVE-RECALL FLASHCARDS (30 HIGH-YIELD)</span>
+              <div class="flex g6 aic">
+                <select id="fc-cat" class="select sel-sm" onchange="fcIdx=0;fcFlip=false;renderFC()">
+                  <option value="ALL">All 6 Subjects</option><option value="REV">Review Again Only</option>
+                  <option value="Maths">Maths Standard</option><option value="Science">Science</option>
+                  <option value="SST">Social Science</option><option value="English">English</option>
+                  <option value="Odia">Odia</option><option value="IT">IT (402)</option>
+                </select>
+                <span class="mono" id="fc-prog" style="font-size:11px;color:var(--cyan);">1 / 30</span>
+              </div>
+            </div>
+            <div class="fc-box" onclick="fcFlip=!fcFlip;renderFC()">
+              <span class="pill p-cyan" id="fc-tag" style="position:absolute;top:10px;left:10px;">SUBJECT</span>
+              <span class="mono" id="fc-side" style="position:absolute;top:12px;right:12px;font-size:9.5px;color:var(--muted);">PROMPT (TAP TO FLIP)</span>
+              <div id="fc-body" style="font-size:15px;font-weight:700;line-height:1.55;margin-top:18px;"></div>
+            </div>
+            <div class="flex fwrap aic jcb g8 mt12">
+              <div class="flex g6"><button class="btn btn-sm" onclick="fcMove(-1)">← Prev</button><button class="btn btn-sm" onclick="fcMove(1)">Next →</button></div>
+              <div class="flex g6">
+                <button class="btn btn-sm p-rs" onclick="fcRate('review')">Review Again</button>
+                <button class="btn btn-em btn-sm" onclick="fcRate('got')">Got It ✓</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card c5">
+            <div class="card-hdr">
+              <span class="ctitle" style="color:var(--amber);">10-MIN BLANK-SHEET WRITING ARENA</span>
+              <span class="pill p-am mono" id="blurt-clk">10:00</span>
+            </div>
+            <div class="flex g6 mb12">
+              <select id="blurt-u" class="select sel-sm" style="flex:1;" onchange="renderBlurt()">
+                <option value="Maths">Maths: Theorems &amp; Formulas</option>
+                <option value="Science">Science: Equations &amp; Ray Rules</option>
+                <option value="SST">SST: History Dates &amp; 5M Maps</option>
+                <option value="English">English: Formats &amp; Poetic Devices</option>
+                <option value="Odia">Odia: Chhanda &amp; Byakarana</option>
+                <option value="IT">IT 402: LibreOffice &amp; SQL</option>
+              </select>
+              <button class="btn btn-am btn-sm" id="blurt-btn" onclick="toggleBlurt()">▶ 10m</button>
+              <button class="btn btn-sm" onclick="resetBlurt()">Reset</button>
+            </div>
+            <textarea id="blurt-pad" class="textarea mono mb12" rows="4" placeholder="Close books! Write formulas, dates, equations or SQL from memory..."></textarea>
+            <div id="blurt-list" class="grid" style="gap:5px;max-height:220px;overflow-y:auto;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== MODULE 7: SAMPLE PAPER ANALYTICS & 95%+ TRAJECTORY ==================== -->
+      <section id="tab-mock" class="tab">
+        <div id="low-rec-box" class="card mb12" style="display:none;background:var(--rose-bg);border-color:var(--rose);font-size:12px;">
+          <strong class="mono" style="color:var(--rose);">⚠ LOW-SCORE RECOVERY PROTOCOL (&lt;85% DETECTED):</strong> Pause new sample papers for 24 hours. Audit every lost mark into Module 5 (`[CON]`/`[STEP]`/`[CBQ]`/`[PRES]`), re-read NCERT boxes for those exact chapters, and rewrite the failed answers cold.
+        </div>
+
+        <div class="grid g12 mb12">
+          <div class="card c8">
+            <div class="card-hdr">
+              <div>
+                <span class="ctitle">95%+ SCORE TRAJECTORY (SVG CHART)</span>
+                <div style="font-size:11px;color:var(--dim);">95% Target (Green Dashed) • 90% Safety Floor (Amber Dashed)</div>
+              </div>
+              <span class="pill p-em mono" id="an-avg">AVG: --%</span>
+            </div>
+            <div class="tbl-wrap">
+              <svg id="an-svg" viewBox="0 0 720 225" style="width:100%;min-width:480px;height:225px;display:block;"></svg>
+            </div>
+          </div>
+
+          <div class="card c4">
+            <div class="card-hdr"><span class="ctitle">LOG SAMPLE / PRE-BOARD / PYQ</span></div>
+            <div class="grid" style="gap:7px;">
+              <select id="lg-sub" class="select sel-sm" style="width:100%;" onchange="document.getElementById('lg-max').value=this.value==='IT'?50:80;document.getElementById('lg-int').value=this.value==='IT'?50:20;">
+                <option value="Maths">Maths Standard (041)</option><option value="Science">Science (086)</option>
+                <option value="IT">IT (402)</option><option value="English">English (184)</option>
+                <option value="Odia">Odia (013)</option><option value="SST">Social Science (087)</option>
+              </select>
+              <input type="text" id="lg-name" class="input" placeholder="Paper Name (e.g., CBSE SQP 2027)">
+              <div class="grid g3" style="gap:6px;">
+                <input type="number" id="lg-sc" class="input mono" placeholder="Theory">
+                <input type="number" id="lg-max" class="input mono" value="80" placeholder="Max">
+                <input type="number" id="lg-int" class="input mono" value="20" placeholder="Int">
+              </div>
+              <select id="lg-type" class="select sel-sm" style="width:100%;">
+                <option value="SQP">Official / Sample Paper</option><option value="Pre-Board">School Pre-Board</option><option value="PYQ">Board PYQ Paper</option>
+              </select>
+              <button class="btn btn-em" onclick="logPaper()">+ LOG PAPER SCORE</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid g12">
+          <div class="card c5">
+            <div class="card-hdr"><span class="ctitle">SUBJECT-WISE AVERAGE %</span></div>
+            <div id="sub-avgs" class="grid" style="gap:8px;"></div>
+          </div>
+          <div class="card c7">
+            <div class="card-hdr"><span class="ctitle">LOGGED PAPERS HISTORY</span><span class="mono" id="lg-cnt" style="font-size:11px;color:var(--dim);">0 Papers</span></div>
+            <div class="tbl-wrap">
+              <table><thead><tr><th>Date</th><th>Subject</th><th>Paper</th><th>Theory</th><th>Total %</th><th>Del</th></tr></thead><tbody id="lg-tbody"></tbody></table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== MODULE 8: FOREVER-FREE HOSTING KIT, DISCIPLINE & LOGISTICS ==================== -->
+      <section id="tab-vault" class="tab active">
+        <div class="card mb12">
+          <div class="card-hdr">
+            <div>
+              <span class="ctitle" style="color:var(--cyan);">1-CLICK FOREVER-FREE ANY-DEVICE PWA HOSTING KIT</span>
+              <div style="font-size:11.5px;color:var(--dim);margin-top:2px;">Download these 3 files → upload to free GitHub Pages or Cloudflare Pages → install full-screen on unlimited Android, iPhone &amp; Laptops!</div>
+            </div>
+            <span class="pill p-em" id="pwa-sw-st">PWA Hook Ready</span>
+          </div>
+          <div class="grid g3 mb12" style="gap:8px;">
+            <button class="btn btn-em" onclick="downloadIndexHTML()">⬇ 1. Download index.html</button>
+            <button class="btn btn-cyan" onclick="downloadManifest()">⬇ 2. Download manifest.json</button>
+            <button class="btn btn-vi" onclick="downloadSW()">⬇ 3. Download sw.js (Offline)</button>
+          </div>
+          <div class="flex fwrap aic jcb g8 mb12">
+            <div class="flex fwrap g6">
+              <button class="btn btn-cyan btn-sm" id="it-and" onclick="setInstallTab('and')">Android (Chrome)</button>
+              <button class="btn btn-sm" id="it-ios" onclick="setInstallTab('ios')">iPhone / iPad (Safari)</button>
+              <button class="btn btn-sm" id="it-lap" onclick="setInstallTab('lap')">Windows / Mac / Linux</button>
+            </div>
+            <button class="btn btn-am btn-sm" onclick="triggerPWAInstall()">⚡ Install Native App</button>
+          </div>
+          <div id="install-guide" style="font-size:12px;line-height:1.55;color:var(--dim);padding:10px;border-radius:8px;background:var(--input);border:1px solid var(--border);"><strong>Android (Chrome):</strong> 1) Download the 3 files above &amp; upload to free GitHub Pages or Cloudflare Pages. 2) Open your HTTPS URL in Chrome. 3) Tap <strong>⚡ Install Native App</strong> (or ⋮ Menu → Install app). Works 100% offline in Airplane Mode.</div>
+        </div>
+
+        <div class="grid g12 mb12">
+          <div class="card c6">
+            <div class="card-hdr"><span class="ctitle" style="color:var(--emerald);">STORAGE HEALTH &amp; CROSS-DEVICE SYNC</span><span class="pill p-em" id="v-health">localStorage + IndexedDB Mirror</span></div>
+            <div class="mono mb12" id="v-counts" style="font-size:10.5px;color:var(--dim);padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid var(--border);">Records: 71 Days | 72 Chapters | 2 Mistakes | 0 Papers</div>
+            <div class="grid g2 mb12" style="gap:8px;">
+              <button class="btn btn-cyan" onclick="exportJSON()">⬇ Export JSON Backup</button>
+              <label class="btn" style="cursor:pointer;">⬆ Import JSON Backup<input type="file" accept=".json" style="display:none;" onchange="importJSON(event)"></label>
+            </div>
+            <button class="btn btn-sm p-rs" onclick="document.getElementById('mod-reset').classList.add('open')">Reset All Data</button>
+          </div>
+
+          <div class="card c6">
+            <div class="card-hdr"><span class="ctitle">CBSE 2027 INTERNAL (JAN 1–FEB 13) &amp; EXAM LOGISTICS</span></div>
+            <div id="log-list" class="grid" style="gap:7px;">
+    <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid var(--border);cursor:pointer;font-size:12px;">
+      <input type="checkbox" onchange="S.log[0]=!S.log[0];save();renderVault()" style="margin-top:2px;accent-color:var(--emerald);">
+      <span>Internal Assessment &amp; Practicals Window: Jan 1 – Feb 13, 2027 (Lock 20/20 &amp; 50/50!)</span>
+    </label>
+    <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid var(--border);cursor:pointer;font-size:12px;">
+      <input type="checkbox" onchange="S.log[1]=!S.log[1];save();renderVault()" style="margin-top:2px;accent-color:var(--emerald);">
+      <span>Collect &amp; laminate/photocopy Official CBSE Admit Card (verify Name, Roll No, 6 Subjects)</span>
+    </label>
+    <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid var(--border);cursor:pointer;font-size:12px;">
+      <input type="checkbox" onchange="S.log[2]=!S.log[2];save();renderVault()" style="margin-top:2px;accent-color:var(--emerald);">
+      <span>Reach Exam Centre by 9:30 AM (Gates close 10:00 AM; Reading Time 10:15–10:30 AM)</span>
+    </label>
+    <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid var(--border);cursor:pointer;font-size:12px;">
+      <input type="checkbox" onchange="S.log[3]=!S.log[3];save();renderVault()" style="margin-top:2px;accent-color:var(--emerald);">
+      <span>Transparent pouch ONLY: 3 Blue Ball/Gel Pens, Pencil, Eraser, Ruler, Geometry Box</span>
+    </label>
+    <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid var(--border);cursor:pointer;font-size:12px;">
+      <input type="checkbox" onchange="S.log[4]=!S.log[4];save();renderVault()" style="margin-top:2px;accent-color:var(--emerald);">
+      <span>Zero prohibited items: No smartwatches, calculators, mobile phones, or printed slips</span>
+    </label>
+    <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid var(--border);cursor:pointer;font-size:12px;">
+      <input type="checkbox" onchange="S.log[5]=!S.log[5];save();renderVault()" style="margin-top:2px;accent-color:var(--emerald);">
+      <span>Use 10:15–10:30 AM Reading Time to pick internal choices &amp; plan Section E/D first</span>
+    </label>
+    <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid var(--border);cursor:pointer;font-size:12px;">
+      <input type="checkbox" onchange="S.log[6]=!S.log[6];save();renderVault()" style="margin-top:2px;accent-color:var(--emerald);">
+      <span>Verify Odia (Feb 27) &amp; IT 402 (Feb 24) pre-finished before Feb 10</span>
+    </label></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr"><span class="ctitle" style="color:var(--rose);">STRICT-LOCK DISTRACTION BREACH LOG</span><span class="pill p-rs" id="v-str">0 Breaches</span></div>
+          <div class="tbl-wrap">
+            <table><thead><tr><th>Timestamp</th><th>Day</th><th>Trigger</th><th>Penalty</th></tr></thead><tbody id="v-tbody"><tr><td colspan="4" class="mono" style="text-align:center;color:var(--emerald);padding:16px;">ZERO DISTRACTION BREACHES LOGGED.</td></tr></tbody></table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- ==================== DRAWER 1: FORMULA, EQUATION & FORMAT VAULT (F) ==================== -->
+<aside class="drawer" id="drawer-form">
+  <div class="d-hdr"><span class="mono" style="font-weight:800;font-size:11.5px;color:var(--cyan);">FORMULA, EQUATION &amp; FORMAT VAULT</span><button class="btn btn-sm" onclick="toggleDrawer('form')">×</button></div>
+  <div class="d-body">
+    <div class="flex fwrap g6 mb12" id="fv-tabs"></div>
+    <div id="fv-body" style="font-size:12.5px;line-height:1.65;color:var(--text);"></div>
+  </div>
+</aside>
+
+<!-- ==================== DRAWER 2: LIVE 95%+ & BEST-OF-5 SIMULATOR (P) ==================== -->
+<aside class="drawer" id="drawer-sim">
+  <div class="d-hdr"><span class="mono" style="font-weight:800;font-size:11.5px;color:var(--emerald);">LIVE 95%+ &amp; BEST-OF-5 SIMULATOR</span><button class="btn btn-sm" onclick="toggleDrawer('sim')">×</button></div>
+  <div class="d-body">
+    <div class="grid g2 mb12" style="gap:8px;">
+      <div class="card" style="padding:10px;text-align:center;border-color:var(--emerald);background:var(--emerald-bg);">
+        <div class="mono" style="font-size:9.5px;color:var(--emerald);">BEST-OF-5 % (IT RULE)</div>
+        <div class="mono" id="sim-b5" style="font-size:24px;font-weight:900;color:var(--strong);">95.0%</div>
+      </div>
+      <div class="card" style="padding:10px;text-align:center;border-color:var(--cyan);background:var(--cyan-bg);">
+        <div class="mono" style="font-size:9.5px;color:var(--cyan);">ALL-6 OVERALL %</div>
+        <div class="mono" id="sim-all" style="font-size:24px;font-weight:900;color:var(--strong);">95.0%</div>
+      </div>
+    </div>
+    <div id="sim-verdict" class="mono mb12" style="font-size:11px;padding:8px;border-radius:8px;background:var(--input);border:1px solid var(--border);"></div>
+    <div id="sim-sliders" class="grid" style="gap:10px;"></div>
+  </div>
+</aside>
+
+<!-- ==================== DRAWER 3: OFFLINE FOCUS AUDIO SYNTHESIZER (A) ==================== -->
+<aside class="drawer" id="drawer-audio" style="width:320px;">
+  <div class="d-hdr"><span class="mono" style="font-weight:800;font-size:11.5px;color:var(--cyan);">OFFLINE FOCUS AUDIO</span><button class="btn btn-sm" onclick="toggleDrawer('audio')">×</button></div>
+  <div class="d-body" style="display:flex;flex-direction:column;gap:12px;">
+    <p style="font-size:12px;color:var(--dim);">100% offline Web Audio API synthesizer. Zero external MP3s.</p>
+    <div class="grid" style="gap:8px;">
+      <button class="btn" onclick="setAudio('off')">🔇 Stop Audio</button>
+      <button class="btn p-cyan" onclick="setAudio('brown')">🌊 Brown Noise (Deep Study)</button>
+      <button class="btn p-vi" onclick="setAudio('pink')">🌧 Pink Noise (Balanced)</button>
+      <button class="btn p-em" onclick="setAudio('rain')">☔ Soft Rain / Filtered White</button>
+      <button class="btn p-am" onclick="setAudio('hum')">⚡ 40Hz / 10Hz Focus Hum</button>
+    </div>
+    <div>
+      <label class="mono" style="font-size:10.5px;color:var(--dim);">VOLUME: <span id="aud-vlbl">30%</span></label>
+      <input type="range" min="1" max="100" value="30" style="width:100%;margin-top:6px;" oninput="setAudioVol(this.value)">
+    </div>
+  </div>
+</aside>
+
+<!-- RESET MODAL -->
+<div class="modal-bg" id="mod-reset">
+  <div class="modal" style="max-width:380px;text-align:center;">
+    <h3 class="mono" style="color:var(--rose);margin-bottom:8px;">RESET ALL BOARD DATA?</h3>
+    <p style="font-size:12px;color:var(--dim);margin-bottom:14px;">Export a JSON backup first if you want to keep your progress.</p>
+    <div class="flex g8"><button class="btn" style="flex:1;" onclick="document.getElementById('mod-reset').classList.remove('open')">CANCEL</button><button class="btn btn-rs" style="flex:1;" onclick="doReset()">WIPE</button></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+// ============================================================================
+// 1. ZERO-FAILURE SHIELD, STORAGE (localStorage + IndexedDB) & PWA HOOKS
+// ============================================================================
+window.onerror = function(m) { try { toast('Shielded: ' + String(m).slice(0,50)); } catch(e){} return true; };
+window.onunhandledrejection = function() { return true; };
+
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
+const STORE_KEY = 'cbse10_2027_apex_v1';
+const IDBMirror = (() => {
+  let db = null, ok = false;
+  try {
+    const req = indexedDB.open('CBSE10ApexDB', 1);
+    req.onupgradeneeded = e => { e.target.result.createObjectStore('kv'); };
+    req.onsuccess = e => { db = e.target.result; ok = true; };
+  } catch(e) { ok = false; }
+  return {
+    isOk: () => ok,
+    put: (k, v) => { try { if(!db) return; const tx = db.transaction('kv','readwrite'); tx.objectStore('kv').put(v, k); } catch(e){} },
+    get: (k, cb) => {
+      try {
+        if(!db) return cb(null);
+        const tx = db.transaction('kv','readonly'), r = tx.objectStore('kv').get(k);
+        r.onsuccess = () => cb(r.result || null); r.onerror = () => cb(null);
+      } catch(e) { cb(null); }
+    }
+  };
+})();
+
+const SafeStorage = (() => {
+  let mem = {}, fallback = false;
+  try { localStorage.setItem('__c10_t','1'); localStorage.removeItem('__c10_t'); } catch(e) { fallback = true; }
+  return {
+    isFallback: () => fallback,
+    get: k => { try { return fallback ? (mem[k]||null) : localStorage.getItem(k); } catch(e){ fallback=true; return mem[k]||null; } },
+    set: (k,v) => {
+      IDBMirror.put(k, v);
+      try { if(fallback) mem[k]=v; else localStorage.setItem(k,v); return true; } catch(e){ fallback=true; mem[k]=v; return false; }
+    },
+    del: k => { IDBMirror.put(k, null); try { delete mem[k]; if(!fallback) localStorage.removeItem(k); } catch(e){} }
+  };
+})();
+
+const PWA_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192"><rect width="192" height="192" rx="38" fill="#080c14"/><circle cx="96" cy="96" r="66" fill="none" stroke="#10b981" stroke-width="10"/><text x="96" y="88" font-family="monospace" font-size="30" font-weight="bold" fill="#38bdf8" text-anchor="middle">CBSE 10</text><text x="96" y="124" font-family="monospace" font-size="34" font-weight="bold" fill="#10b981" text-anchor="middle">95+</text></svg>`;
+const PWA_ICON_URL = 'data:image/svg+xml;base64,' + btoa(PWA_ICON_SVG);
+let deferredPWA = null, swActive = false;
+
+window.addEventListener('beforeinstallprompt', e => {
+  e.preventDefault(); deferredPWA = e;
+  const hb = document.getElementById('hdr-inst-btn'); if (hb) hb.style.display = 'inline-flex';
+});
+window.addEventListener('appinstalled', () => {
+  deferredPWA = null;
+  const hb = document.getElementById('hdr-inst-btn'); if (hb) hb.style.display = 'none';
+  toast('CBSE 10 APEX OS Installed!');
+});
+function triggerPWAInstall() {
+  if (deferredPWA) { deferredPWA.prompt(); deferredPWA.userChoice.then(() => { deferredPWA = null; }).catch(()=>{}); }
+  else { goTab('vault'); toast('Upload the 3 Hosting Kit files to GitHub/Cloudflare Pages, then tap browser Install / Add to Home Screen.'); }
+}
+(function initPWA() {
+  try {
+    const l1 = document.createElement('link'); l1.rel='apple-touch-icon'; l1.href=PWA_ICON_URL; l1.setAttribute('data-dyn-pwa','1'); document.head.appendChild(l1);
+    const attachBlob = () => {
+      const m = { name:'CBSE 10 // BOARD 95+ APEX OS (2027)', short_name:'CBSE 10 95+', start_url:'./', display:'standalone', background_color:'#080c14', theme_color:'#080c14', icons:[{src:PWA_ICON_URL,sizes:'192x192',type:'image/svg+xml'}] };
+      const l2 = document.createElement('link'); l2.rel='manifest'; l2.href=URL.createObjectURL(new Blob([JSON.stringify(m)],{type:'application/manifest+json'})); l2.setAttribute('data-dyn-pwa','1'); document.head.appendChild(l2);
+    };
+    if (location.protocol==='https:' || location.hostname==='localhost' || location.hostname==='127.0.0.1') {
+      fetch('./manifest.json',{cache:'no-store'}).then(r=>{
+        if(r.ok){ const l2=document.createElement('link'); l2.rel='manifest'; l2.href='./manifest.json'; l2.setAttribute('data-dyn-pwa','1'); document.head.appendChild(l2); }
+        else attachBlob();
+      }).catch(attachBlob);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.register('./sw.js').then(()=>{
+          swActive = true; const st = document.getElementById('pwa-sw-st'); if(st) st.textContent='Offline SW Active ✓';
+        }).catch(()=>{});
+      }
+    } else attachBlob();
+  } catch(e){}
+})();
+
+// ============================================================================
+// 2. VERIFIED OFFICIAL CBSE CLASS 10 (2026-27) CURRICULUM & DATA
+// ============================================================================
+const EXAM_DATES = {
+  start: { name:'Boards Start', ms:new Date('2027-02-16T10:30:00+05:30').getTime() },
+  math:  { name:'Maths (041)',  ms:new Date('2027-02-17T10:30:00+05:30').getTime() },
+  sci:   { name:'Science (086)',ms:new Date('2027-02-22T10:30:00+05:30').getTime() },
+  it:    { name:'IT (402)',     ms:new Date('2027-02-24T10:30:00+05:30').getTime() },
+  eng:   { name:'English (184)',ms:new Date('2027-02-26T10:30:00+05:30').getTime() },
+  odia:  { name:'Odia (013)',   ms:new Date('2027-02-27T10:30:00+05:30').getTime() },
+  sst:   { name:'SST (087)',    ms:new Date('2027-03-08T10:30:00+05:30').getTime() }
+};
+
+const LOOP_STEPS = [
+  { id:0, lbl:'1. NCERT ACTIVE', sub:'Text, Boxes & Activities' },
+  { id:1, lbl:'2. EXAMPLES + EX', sub:'Solved + Back Exercises' },
+  { id:2, lbl:'3. CBQ & PYQ', sub:'50% Competency & Case' },
+  { id:3, lbl:'4. WRITTEN AUDIT', sub:'Timed Steps & Keywords' },
+  { id:4, lbl:'5. VAULT & SLEEP', sub:'Mistakes + 8h Sleep' }
+];
+
+const GATE_ITEMS = [
+  'Read NCERT lines, shaded boxes & activities (not passive video watching)',
+  'Practiced writing answers/steps on paper (not just mental reading)',
+  'Solved at least 5 Competency / Assertion-Reason / Case-Study Qs today',
+  'Logged every silly slip or lost step-mark into Module 5 Mistake Vault',
+  'Zero phone/social distractions during active focus blocks'
+];
+
+const SCHED_SCHOOL = [
+  { s:'06:00–07:30', sH:6, eH:7.5, m:90, n:'Morning Peak: Maths / Science NCERT + Examples' },
+  { s:'07:30–10:00', sH:7.5, eH:10, m:60, n:'Ready, Breakfast & Commute (Flashcard Skim)' },
+  { s:'10:00–16:00', sH:10, eH:16, m:60, n:'School Hours (Use Free Periods for Odia/IT/Eng)' },
+  { s:'16:30–18:30', sH:16.5, eH:18.5, m:120, n:'Block 2: Written PYQs & 50% Competency Drills' },
+  { s:'19:00–20:30', sH:19, eH:20.5, m:90, n:'Block 3: SST / English / Odia / IT 402 Writing' },
+  { s:'21:00–22:00', sH:21, eH:22, m:60, n:'Mistake Vault Spaced Review + 10m Blurt' },
+  { s:'22:30–06:00', sH:22.5, eH:6, m:450, n:'Mandatory 7.5–8 Hr Sleep Lock' }
+];
+const SCHED_LEAVE = [
+  { s:'07:00–09:30', sH:7, eH:9.5, m:150, n:'Block 1: NCERT Deep Read + Solved Examples' },
+  { s:'10:15–13:30', sH:10.25, eH:13.5, m:195, n:'BOARD EXAM SYNC (10:15 Read + 10:30–1:30 Full Paper/Writing)' },
+  { s:'13:30–15:00', sH:13.5, eH:15, m:90, n:'Lunch, Rest & 20m Power Nap' },
+  { s:'15:00–17:30', sH:15, eH:17.5, m:150, n:'Block 3: Marking-Scheme Audit + Mistake Vault' },
+  { s:'18:00–20:00', sH:18, eH:20, m:120, n:'Block 4: Odia / IT 402 / SST Map & CBQ Drills' },
+  { s:'20:45–21:45', sH:20.75, eH:21.75, m:60, n:'10m Blank-Sheet Blurt + Formula Vault Sweep' },
+  { s:'22:30–06:30', sH:22.5, eH:6.5, m:480, n:'Mandatory 8 Hr Sleep Lock' }
+];
+
+const SUBJECTS = {
+  math: {
+    key:'math', code:'041', name:'Mathematics Standard', date:'Wed, Feb 17, 2027', time:'10:30 AM–1:30 PM', maxT:80, maxI:20, gap:'First Exam',
+    weight:'Number Sys 6 | Algebra 20 | Coord Geo 6 | Geometry 15 | Trig 12 | Mensuration 10 | Stat & Prob 11',
+    chapters:[
+      ['Real Numbers','A'],['Polynomials','A'],['Pair of Linear Equations in Two Variables','S'],['Quadratic Equations','S'],
+      ['Arithmetic Progressions','S'],['Triangles (BPT & Similarity)','S'],['Coordinate Geometry','A'],['Introduction to Trigonometry','S'],
+      ['Some Applications of Trigonometry','A'],['Circles (Tangent Theorems)','S'],['Areas Related to Circles','A'],
+      ['Surface Areas and Volumes','S'],['Statistics (Mean, Median, Mode)','S'],['Probability','A']
+    ]
+  },
+  sci: {
+    key:'sci', code:'086', name:'Science', date:'Mon, Feb 22, 2027', time:'10:30 AM–1:30 PM', maxT:80, maxI:20, gap:'4-Day Gap (Feb 18–21)',
+    weight:'Chemical Substances 25 | World of Living 25 | Natural Phenomena 12 | Effects of Current 13 | Natural Resources 5',
+    chapters:[
+      ['Chemical Reactions & Equations','S'],['Acids, Bases and Salts','S'],['Metals and Non-metals','S'],['Carbon and its Compounds','S'],
+      ['Life Processes','S'],['Control and Coordination','A'],['How do Organisms Reproduce?','S'],['Heredity','A'],
+      ['Light – Reflection and Refraction','S'],['The Human Eye and the Colourful World','A'],['Electricity (Ohm, Power, Heating)','S'],
+      ['Magnetic Effects of Electric Current','A'],['Our Environment (5M Direct)','B']
+    ]
+  },
+  it: {
+    key:'it', code:'402', name:'Information Technology', date:'Wed, Feb 24, 2027', time:'10:30 AM–12:30 PM', maxT:50, maxI:50, gap:'1-Day Gap (Pre-Finish!)',
+    weight:'Part A Employability 10 (Comm 2, Self-Mgmt 3, ICT 1, Entrep 3, Green 1) | Part B Subject 40 (Writer 8, Calc 10, Base/DBMS 12, Health & Safety 10) | Practical 50',
+    chapters:[
+      ['Part A: Communication Skills (2M)','B'],['Part A: Self-Management Skills (3M)','A'],['Part A: ICT Skills (1M)','B'],
+      ['Part A: Entrepreneurial Skills (3M)','A'],['Part A: Green Skills (1M)','B'],
+      ['Part B: Digital Documentation – LibreOffice Writer (8M)','S'],['Part B: Electronic Spreadsheet – LibreOffice Calc (10M)','S'],
+      ['Part B: Database Management – LibreOffice Base & SQL (12M)','S'],['Part B: Maintain Healthy, Safe & Secure Working Env (10M)','S'],
+      ['Practical File, Viva & Lab Test (50M)','S']
+    ]
+  },
+  eng: {
+    key:'eng', code:'184', name:'English Lang & Lit', date:'Fri, Feb 26, 2027', time:'10:30 AM–1:30 PM', maxT:80, maxI:20, gap:'1-Day Gap',
+    weight:'Reading 20 | Grammar & Writing 20 | Literature 40 (First Flight + Footprints Without Feet)',
+    chapters:[
+      ['Sec A: Discursive & Case-Based Factual Passages (20M)','S'],['Sec B: Integrated Grammar (Tenses, Modals, Reported, SVA) (10M)','S'],
+      ['Sec B: Formal Letter & Analytical Paragraph (10M)','S'],['First Flight Prose (A Letter to God → Proposal)','S'],
+      ['First Flight Poems (Dust of Snow → Anne Gregory + Poetic Devices)','S'],['Footprints Without Feet (Triumph of Surgery → Book That Saved Earth)','A'],
+      ['Extracts & 6-Mark Value/Comparative Long Answers','S']
+    ]
+  },
+  odia: {
+    key:'odia', code:'013', name:'Odia', date:'Sat, Feb 27, 2027', time:'10:30 AM–1:30 PM', maxT:80, maxI:20, gap:'ZERO-DAY GAP! (CRITICAL)',
+    weight:'Unseen Passage 10 | Writing 12 | Madhyamika Byakarana Grammar 10 | Sahitya Sindhu Literature 48',
+    chapters:[
+      ['Unseen Passage / Bodha Parikshana (10M)','A'],['Writing: Rachana (Essay) & Patra/Darakhasta (12M)','S'],
+      ['Byakarana: Bakya Paribartana, Rudhi & Lokabani','S'],['Byakarana: Chhanda & Alankara (10M Total Grammar)','S'],
+      ['Sahitya Sindhu: Gadya (Prose Chapters)','S'],['Sahitya Sindhu: Padya (Poetry & Bhaba Samprasaran)','S'],
+      ['Sahitya Sindhu: Galpa & Ekankika (Stories & Drama — 48M Lit)','S']
+    ]
+  },
+  sst: {
+    key:'sst', code:'087', name:'Social Science', date:'Mon, Mar 8, 2027', time:'10:30 AM–1:30 PM', maxT:80, maxI:20, gap:'8-Day Mega Gap (Feb 28–Mar 7)',
+    weight:'History 20 | Geography 20 | Political Science 20 | Economics 20 (Includes 5-Mark Map Work: 2M Hist + 3M Geo)',
+    chapters:[
+      ['Hist: The Rise of Nationalism in Europe','S'],['Hist: Nationalism in India (+2M Map)','S'],['Hist: The Making of a Global World (Sec 1–1.3)','B'],
+      ['Hist: Print Culture and the Modern World','S'],['Geo: Resources and Development','A'],['Geo: Forest and Wildlife Resources','B'],
+      ['Geo: Water Resources (+Map)','A'],['Geo: Agriculture','S'],['Geo: Minerals and Energy Resources (+Map)','S'],
+      ['Geo: Manufacturing Industries (+Map)','S'],['Geo: Lifelines of National Economy (Map Only)','A'],
+      ['Civics: Power-Sharing','S'],['Civics: Federalism','S'],['Civics: Gender, Religion and Caste','A'],
+      ['Civics: Political Parties','S'],['Civics: Outcomes of Democracy','A'],
+      ['Eco: Development','A'],['Eco: Sectors of the Indian Economy','S'],['Eco: Money and Credit','S'],
+      ['Eco: Globalisation and the Indian Economy (Selected)','A'],['5-Mark Map Work Mastery (2M History + 3M Geography)','S']
+    ]
+  }
+};
+
+// Generate 71-Day Master War-Plan (Dec 28, 2026 -> Mar 8, 2027)
+const ROADMAP = (() => {
+  const t0 = new Date('2026-12-28T00:00:00+05:30').getTime();
+  const plan = [];
+  const p1 = [
+    ['Maths + Odia','Real Numbers, Polynomials + Odia Gadya Ch 1–2','NCERT Examples + 10 written Qs'],
+    ['Science + IT','Chemical Reactions & Acids/Bases + IT Writer Styles','Balance 20 equations + Writer menus'],
+    ['Maths + SST','Linear Equations + Nationalism in India (+2M Map)','Graph/Elimination + INC sessions map'],
+    ['Science + Eng','Metals & Non-Metals + First Flight Prose 1–3','Activity boxes + 2 extract Qs'],
+    ['Maths + Odia','Quadratic Equations + Odia Byakarana (Chhanda/Rudhi)','Discriminant cases + 15 grammar Qs'],
+    ['Science + SST','Carbon & Compounds + Power-Sharing & Federalism','IUPAC/Homologous + 5-pt answers'],
+    ['Maths + IT','Arithmetic Progressions + IT Calc (Scenarios/Goal Seek)','AP nth/Sn sums + Calc shortcuts'],
+    ['Science + Eng','Life Processes (Nutrition/Respiration) + Eng Grammar','Labeled diagrams + 15 grammar edits'],
+    ['Maths + Odia','Triangles (BPT & Similarity) + Odia Padya Ch 1–3','Write BPT proof 3 times cold'],
+    ['Science + SST','Life Processes (Transp/Excretion) + Rise of Nationalism Europe','Heart/Nephron diagrams + Unifications'],
+    ['Maths + IT','Coordinate Geometry + IT Base/DBMS (Tables, Keys, SQL)','Section/Distance + 10 SQL queries'],
+    ['Science + Eng','Control & Coordination + Formal Letter & Analytical Para','Hormones table + 2 timed writings'],
+    ['Maths + Odia','Intro to Trigonometry + Odia Galpa & Ekankika','Prove all 10 NCERT identities'],
+    ['Science + SST','How do Organisms Reproduce + Resources & Agriculture','Reproductive diagrams + Crop table'],
+    ['Maths + IT','Applications of Trig + IT Health, Safe & Secure Env','Heights & Distances + Safety rules'],
+    ['Science + Eng','Heredity + Light (Reflection/Refraction Ray Diagrams)','Monohybrid/Dihybrid + 12 Ray Diagrams'],
+    ['Maths + Odia','Circles (Both Theorems) + Odia Rachana & Patra','Write Tangent theorems + 1 essay'],
+    ['Science + SST','Human Eye + Minerals, Energy & Manufacturing (+3M Map)','Defects + All 3M Geo Map locations'],
+    ['Maths + Eng','Areas Related to Circles + Surface Areas & Volumes','Formula sheet + Combination solids'],
+    ['Science + SST','Electricity + Magnetic Effects + Eco (Dev/Sectors/Money)','Ohm/Power numericals + SHG/RBI notes']
+  ];
+  p1.forEach((x,i) => plan.push({ day:i+1, phase:1, subj:x[0], title:x[1], out:x[2] }));
+
+  for (let i=21; i<=35; i++) {
+    const rot = [
+      ['Maths CBQ + Odia','Algebra & Geometry 50% Competency + Odia Full Lit Revision','25 CBQs + Odia 48M summary'],
+      ['Science CBQ + IT','Chem & Bio Case-Studies/A-R + IT 402 Full Part A & B','25 Science CBQs + 1 IT SQP'],
+      ['SST CBQ + Eng','History/Civics Case-Based + English Unseen & Literature','20 SST CBQs + 2 Reading Passages'],
+      ['Maths PYQ + Odia','Trig, Mensuration & Stat PYQs + Odia Byakarana Drill','30 Maths PYQs + 20 Odia Grammar'],
+      ['Science PYQ + IT','Physics Numericals (Light/Elec) + IT Practical/SQL Drill','25 Physics Qs + 15 SQL Queries']
+    ][(i-21)%5];
+    plan.push({ day:i, phase:2, subj:rot[0], title:`Day ${i}: ${rot[1]}`, out:rot[2] });
+  }
+  for (let i=36; i<=45; i++) {
+    const sqp = [
+      ['Maths SQP #1','10:15–1:30 Full 3-Hr Maths Standard SQP + Audit','Log score in Mod 7 + Mistake Vault'],
+      ['Science SQP #1','10:15–1:30 Full 3-Hr Science SQP + Audit','Log score + Redraw missed diagrams'],
+      ['Odia SQP #1 (PRE-FINISH)','Full 3-Hr Odia Paper (Zero-Day Gap Insurance!)','Lock 95%+ in Odia before Feb 10'],
+      ['IT 402 SQP #1 (PRE-FINISH)','Full 2-Hr IT 402 Theory Paper + SQL Audit','Lock 48+/50 in IT before Feb 10'],
+      ['English SQP #1','10:15–1:30 Full 3-Hr English SQP + Word-Limit Audit','Check Letter/Para formats'],
+      ['SST SQP #1','10:15–1:30 Full 3-Hr SST SQP + 5-Mark Map Test','Zero blank map points'],
+      ['Maths SQP #2','Full 3-Hr Maths Paper (Hard Competency Set)','Audit step-marking & calculations'],
+      ['Science SQP #2','Full 3-Hr Science Paper + Weak Chapter Repair','Fix all [CON] & [CBQ] leaks'],
+      ['Odia + IT Final Lock','Odia Full Rapid Revision + IT 402 Quick Recall','Both Zero/1-Day Gap subjects 100% ready'],
+      ['Mistake Vault Purge','Cold rewrite every unresolved trap in Module 5','Zero pending traps before launchpad']
+    ][i-36];
+    plan.push({ day:i, phase:3, subj:sqp[0], title:sqp[1], out:sqp[2] });
+  }
+  const p4 = [
+    ['Maths Launchpad','Algebra + Real Numbers + Coord Geo Full Revision','NCERT Exemplar + 1 Timed Paper'],
+    ['Maths Launchpad','Geometry (Triangles/Circles) + Trigonometry Proofs','Write all theorems + identities cold'],
+    ['Maths Launchpad','Mensuration + Statistics + Probability + 1 Full SQP','Zero calculation/formula slips'],
+    ['Maths Final Polish','Formula Vault + Mistake Vault + 20 Tough CBQs','Light revision; pack Admit Card'],
+    ['Boards Eve (Feb 15)','Light Formula Scan Only — Stop Study by 8:30 PM','Full 8.5-Hr Sleep before Maths!']
+  ];
+  p4.forEach((x,i) => plan.push({ day:46+i, phase:4, subj:x[0], title:x[1], out:x[2] }));
+
+  const p5 = [
+    ['Feb 16 (Boards Start)','Final 2-Hr Maths Formula & Theorem Calm Review','Rest well; Maths is tomorrow 10:30 AM'],
+    ['EXAM 1: MATHS (041)','BOARD EXAM: Maths Standard (10:30 AM–1:30 PM)','Post-exam rest; light Science Chem Ch 1'],
+    ['Science Gap Day 1','Chemistry (All 4 Ch): Equations, Salts, Carbon','25M Locked + Activity Boxes'],
+    ['Science Gap Day 2','Biology (All 4 Ch): Diagrams, Processes, Heredity','25M Locked + Our Environment (5M)'],
+    ['Science Gap Day 3','Physics (Light, Eye, Electricity, Magnetism)','25M Locked + Ray Diagrams & Numericals'],
+    ['Science Gap Day 4','1 Full Science SQP + Mistake Vault + Early Sleep','Target 76+/80 Theory'],
+    ['EXAM 2: SCIENCE (086)','BOARD EXAM: Science (10:30 AM–1:30 PM)','Evening: Start IT 402 Part A + Writer'],
+    ['IT 402 Gap Day (1d)','IT 402 Full Sweep: Calc, Base/SQL, Health & Safety','1 Timed 2-Hr Paper + Sleep 8h'],
+    ['EXAM 3: IT (402)','BOARD EXAM: IT 402 (10:30 AM–12:30 PM)','Afternoon: English Reading + Grammar'],
+    ['English Gap Day (1d)','English Full Sweep: First Flight, Footprints, Writing','Poetic devices + Formats + Sleep 8h'],
+    ['EXAM 4: ENGLISH (184)','BOARD EXAM: English (10:30 AM–1:30 PM)','ZERO-DAY GAP: 4–9 PM Rapid Odia Scan!'],
+    ['EXAM 5: ODIA (013)','BOARD EXAM: Odia (10:30 AM–1:30 PM)','Celebration rest! 8-Day SST Gap begins'],
+    ['SST Gap Day 1','History: Nationalism in Europe + Nationalism in India','2M History Map + 5-pt timeline'],
+    ['SST Gap Day 2','History: Print Culture + Global World (Sec 1–1.3)','20M History Locked'],
+    ['SST Gap Day 3','Geography: Resources, Forest, Water, Agriculture','Crop table + Dams map'],
+    ['SST Gap Day 4','Geography: Minerals, Manufacturing + 3M Full Map','20M Geography + 5M Map Locked'],
+    ['SST Gap Day 5','Political Science: Power-Sharing, Federalism, Gender','Structured 3M/5M point answers'],
+    ['SST Gap Day 6','Political Science: Parties, Outcomes + Eco Dev/Sectors','20M Civics Locked'],
+    ['SST Gap Day 7','Economics: Money & Credit, Globalisation + 1 SST SQP','20M Eco Locked + Full Paper'],
+    ['SST Gap Day 8','Final 5-Mark Map Test + Dates/Keywords + Early Sleep','Target 78+/80 Theory'],
+    ['EXAM 6: SST (087)','FINAL BOARD EXAM: Social Science (10:30 AM–1:30 PM)','MISSION COMPLETE — 95%+ LOCKED!']
+  ];
+  p5.forEach((x,i) => plan.push({ day:51+i, phase:5, subj:x[0], title:x[1], out:x[2] }));
+
+  return plan.map((r,i) => ({
+    ...r,
+    iso: new Date(t0 + i*86400000).toISOString().slice(0,10),
+    date: new Date(t0 + i*86400000).toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'})
+  }));
+})();
+
+// 24-Question Interactive Competency & Assertion-Reason Bank (4 per subject)
+const CBQ_BANK = [
+  { id:1, sub:'Maths', type:'Case/App MCQ', q:'Two alarm clocks ring at intervals of 50 minutes and 48 minutes. If they ring together at 12:00 noon, at what time will they ring together next?', opts:['A) 8:00 AM next day','B) 12:00 midnight','C) 8:00 PM same day','D) 6:00 AM next day'], ans:0, exp:'LCM(50, 48) = 1200 minutes = 20 hours. 12:00 noon + 20 hours = 8:00 AM next day.' },
+  { id:2, sub:'Maths', type:'Assertion-Reason', q:'Assertion (A): The pair of equations 2x + 3y = 9 and 4x + 6y = 18 has infinitely many solutions. Reason (R): For a₁/a₂ = b₁/b₂ = c₁/c₂, the lines are coincident.', opts:['A) Both A and R are true, R explains A','B) Both A and R are true, R does NOT explain A','C) A is true, R is false','D) A is false, R is true'], ans:0, exp:'2/4 = 3/6 = 9/18 = 1/2. Coincident lines have infinitely many solutions; R correctly explains A.' },
+  { id:3, sub:'Maths', type:'Competency MCQ', q:'If sin θ + cos θ = √2, then the value of tan θ + cot θ is:', opts:['A) 1','B) 2','C) √2','D) 4'], ans:1, exp:'Square both sides: sin²θ + cos²θ + 2sinθcosθ = 2 ⇒ sinθcosθ = 1/2. tanθ + cotθ = 1/(sinθcosθ) = 2.' },
+  { id:4, sub:'Maths', type:'Competency MCQ', q:'A solid sphere of radius r is melted and recast into a solid cone of height r. The radius of the base of the cone is:', opts:['A) r','B) 2r','C) 4r','D) r/2'], ans:1, exp:'(4/3)πr³ = (1/3)πR²(r) ⇒ R² = 4r² ⇒ R = 2r.' },
+  { id:5, sub:'Science', type:'Assertion-Reason', q:'Assertion (A): Silver chloride turns grey in sunlight. Reason (R): Decomposition of AgCl into Ag and Cl₂ takes place in presence of sunlight.', opts:['A) Both A and R are true, R explains A','B) Both A and R are true, R does NOT explain A','C) A is true, R is false','D) A is false, R is true'], ans:0, exp:'2AgCl(s) —sunlight→ 2Ag(s)[grey] + Cl₂(g). Photolytic decomposition; R directly explains A.' },
+  { id:6, sub:'Science', type:'Competency MCQ', q:'A concave mirror produces a real image 3 times magnified when an object is placed at 10 cm in front of it. Where is the image located?', opts:['A) −30 cm','B) +30 cm','C) −15 cm','D) −10 cm'], ans:0, exp:'Real image ⇒ m = −3 = −v/u. With u = −10 cm, −3 = −v/(−10) ⇒ v = −30 cm (in front of mirror).' },
+  { id:7, sub:'Science', type:'Case/App MCQ', q:'In an electric circuit, two resistors of 2 Ω and 4 Ω are connected in series to a 6 V battery. The heat dissipated by the 4 Ω resistor in 5 seconds is:', opts:['A) 5 J','B) 10 J','C) 20 J','D) 30 J'], ans:2, exp:'R_eq = 6 Ω ⇒ I = 6/6 = 1 A. H = I²Rt = (1)² × 4 × 5 = 20 J.' },
+  { id:8, sub:'Science', type:'Competency MCQ', q:'In a food chain (Grass → Deer → Lion), if 20,000 J of energy is available to Grass, how much energy is available to the Lion?', opts:['A) 2000 J','B) 200 J','C) 20 J','D) 2 J'], ans:1, exp:'By 10% Law: Grass (20,000 J) → Deer (2,000 J) → Lion (200 J).' },
+  { id:9, sub:'SST', type:'Source/Comp MCQ', q:'Why did Gandhiji decide to withdraw the Non-Cooperation Movement in February 1922?', opts:['A) Rowlatt Act was repealed','B) Violent incident at Chauri Chaura (Gorakhpur)','C) Signing of Gandhi-Irwin Pact','D) Arrival of Simon Commission'], ans:1, exp:'After protesters set fire to a police station at Chauri Chaura, Gandhiji felt satyagrahis needed proper training in non-violence.' },
+  { id:10, sub:'SST', type:'Assertion-Reason', q:'Assertion (A): Belgium accommodated regional and linguistic diversity peacefully. Reason (R): Community government was elected by people belonging to one language community.', opts:['A) Both A and R are true, R explains A','B) Both A and R are true, R does NOT explain A','C) A is true, R is false','D) A is false, R is true'], ans:0, exp:'Belgium’s power-sharing model (equal ministers + community government) prevented civil strife.' },
+  { id:11, sub:'SST', type:'Competency MCQ', q:'Which soil is ideal for growing cotton, develops deep cracks in hot weather, and is also known as Regur soil?', opts:['A) Alluvial Soil','B) Laterite Soil','C) Black Soil','D) Arid Soil'], ans:2, exp:'Black (Regur) soil of the Deccan trap is rich in moisture-holding capacity and ideal for cotton.' },
+  { id:12, sub:'SST', type:'Competency MCQ', q:'Which body supervises the functioning of formal sources of loans in India?', opts:['A) Ministry of Finance','B) Reserve Bank of India (RBI)','C) State Bank of India','D) NITI Aayog'], ans:1, exp:'RBI monitors banks’ minimum cash balance (CRR) and ensures loans go to small cultivators and businesses, not just profit-makers.' },
+  { id:13, sub:'English', type:'Grammar CBQ', q:'Select the correct option to fill the blank: "Neither the teacher nor the students ____ present in the lab yesterday."', opts:['A) was','B) were','C) is','D) has been'], ans:1, exp:'With "Neither...nor", the verb agrees with the nearer subject ("students" = plural) and past tense ("yesterday") ⇒ "were".' },
+  { id:14, sub:'English', type:'Literature CBQ', q:'In "A Letter to God", the irony at the end of the story lies in the fact that Lencho:', opts:['A) Refused to accept the money','B) Called the very post-office employees who helped him "a bunch of crooks"','C) Forgot to write God’s address','D) Received more than 100 pesos'], ans:1, exp:'Situational irony: the postmaster and staff pooled 70 pesos out of charity, yet Lencho suspected them of stealing 30 pesos.' },
+  { id:15, sub:'English', type:'Poetic Device', q:'In Robert Frost’s "Fire and Ice", "Some say the world will end in fire" uses which primary literary device?', opts:['A) Symbolism & Alliteration','B) Simile','C) Onomatopoeia','D) Oxymoron'], ans:0, exp:'"Fire" symbolizes desire/greed (Symbolism) and "Some say" uses Alliteration.' },
+  { id:16, sub:'English', type:'Reported Speech', q:'Convert to indirect speech: He said to me, "Have you completed the project?"', opts:['A) He asked me if I had completed the project.','B) He asked me that I completed the project.','C) He told me if I have completed the project.','D) He asked me whether had I completed the project.'], ans:0, exp:'Yes/No question uses if/whether + statement word order + present perfect shifts to past perfect.' },
+  { id:17, sub:'IT', type:'LibreOffice Writer', q:'In LibreOffice Writer, which feature allows you to apply the exact same formatting of one paragraph to multiple non-adjacent paragraphs quickly?', opts:['A) Mail Merge','B) Fill Format Mode','C) Track Changes','D) Page Break'], ans:1, exp:'Fill Format Mode (paint bucket icon in Styles deck) applies a selected style to many scattered areas quickly.' },
+  { id:18, sub:'IT', type:'LibreOffice Calc', q:'Which "What-If" analysis tool in LibreOffice Calc works backward to find the input value needed to achieve a known target output?', opts:['A) Consolidate','B) Subtotals','C) Goal Seek','D) Macro Recorder'], ans:2, exp:'Goal Seek (Tools → Goal Seek) calculates the required input cell value for a desired formula result.' },
+  { id:19, sub:'IT', type:'DBMS / SQL', q:'In a relational database table, a field (or set of fields) that uniquely identifies every record and cannot contain NULL values is called a:', opts:['A) Foreign Key','B) Primary Key','C) Alternate Key','D) Candidate Tuple'], ans:1, exp:'A Primary Key enforces entity integrity: unique values and NOT NULL.' },
+  { id:20, sub:'IT', type:'Health & Safety', q:'Which class of fire extinguisher should NEVER be used on electrical fires (Class C/E)?', opts:['A) CO₂ Extinguisher','B) Dry Chemical Powder','C) Water-based Extinguisher','D) Halon / Clean Agent'], ans:2, exp:'Water conducts electricity and causes severe electrocution hazard on live electrical fires.' },
+  { id:21, sub:'Odia', type:'Byakarana (Grammar)', q:'"ଆକାଶ କଇଁଆ ଚିଲିକା ମାଛ" — ଏହି ରୂଢ଼ି / ଲୋକବାଣୀର ସଠିକ୍ ଅର୍ଥ କ\'ଣ? (What is the exact meaning of this Odia idiom?)', opts:['A) ଅତି ସହଜ କାର୍ଯ୍ୟ','B) ଅସମ୍ଭବ କଥା (Impossible thing)','C) ଅତି ପ୍ରିୟ ବନ୍ଧୁ','D) ହଠାତ୍ ବିପଦ'], ans:1, exp:'"ଆକାଶ କଇଁଆ ଚିଲିକା ମାଛ" ଅର୍ଥ ଅସମ୍ଭବ ବା ଅବାସ୍ତବ କଥା (An impossible/unrealistic expectation).' },
+  { id:22, sub:'Odia', type:'Chhanda (Meter)', q:'ଭାଗବତ ବାଣୀ ବା ନବାକ୍ଷରୀ ବୃତ୍ତର ପ୍ରତ୍ୟେକ ପାଦରେ କେତୋଟି ଅକ୍ଷର ଥାଏ? (How many syllables per line in Bhagabata Bani / Nabakshyari Chhanda?)', opts:['A) 9 (ନଅଟି)','B) 11 (ଏଗାରଟି)','C) 14 (ଚଉଦଟି)','D) 16 (ଷୋହଳଟି)'], ans:0, exp:'ନବାକ୍ଷରୀ ବୃତ୍ତ (ଭାଗବତ ବାଣୀ) ର ପ୍ରତ୍ୟେକ ପାଦରେ ୯ଟି ଅକ୍ଷର ଥାଏ।' },
+  { id:23, sub:'Odia', type:'Byakarana (Sentence)', q:'ଯେଉଁ ବାକ୍ୟରେ ଗୋଟିଏ ମାତ୍ର ସମାପିକା କ୍ରିୟା ଥାଏ, ତାହାକୁ କି ବାକ୍ୟ କୁହାଯାଏ?', opts:['A) ଯୌଗିକ ବାକ୍ୟ','B) ଜଟିଳ ବାକ୍ୟ','C) ସରଳ ବାକ୍ୟ (Simple Sentence)','D) ମିଶ୍ର ବାକ୍ୟ'], ans:2, exp:'ଗୋଟିଏ ମାତ୍ର ସମାପିକା କ୍ରିୟା ଥିବା ବାକ୍ୟକୁ ସରଳ ବାକ୍ୟ (Sarala Bakya) କୁହାଯାଏ।' },
+  { id:24, sub:'Odia', type:'Sahitya Sindhu', q:'"ବନ୍ଦେ ଉତ୍କଳ ଜନନୀ" କବିତାର ରଚୟିତା କିଏ? (Who composed "Bande Utkala Janani"?)', opts:['A) ଫକୀରମୋହନ ସେନାପତି','B) କାନ୍ତକବି ଲକ୍ଷ୍ମୀକାନ୍ତ ମହାପାତ୍ର','C) ଗଙ୍ଗାଧର ମେହେର','D) ଗୋପବନ୍ଧୁ ଦାସ'], ans:1, exp:'କାନ୍ତକବି ଲକ୍ଷ୍ମୀକାନ୍ତ ମହାପାତ୍ର "ବନ୍ଦେ ଉତ୍କଳ ଜନନୀ" ରଚନା କରିଥିଲେ।' }
+];
+
+const AUDIT_ITEMS = [
+  'Step-Marking: Every Maths/Physics formula & substitution written explicitly',
+  'Keywords Underlined: Highlighted NCERT terms in Science, SST & English',
+  'Labeled Diagrams: Drawn neatly in pencil with arrows & labels (Bio/Ray/Circuits)',
+  'Word Limit & Structure: Bullet points for 3M/5M SST & crisp 100–120w English',
+  'Units & Boxed Final Answers: Exact SI units + final numerical boxed',
+  'Zero Blank Questions: Attempted every internal choice cleanly'
+];
+
+const FLASHCARDS = [
+  { id:'f1', sub:'Maths', f:'Quadratic Formula & Nature of Roots (D = b² − 4ac)?', b:'x = (−b ± √D)/(2a). D>0: 2 distinct real; D=0: 2 equal real; D<0: no real roots.', r:'review' },
+  { id:'f2', sub:'Maths', f:'Basic Proportionality Theorem (Thales Theorem)?', b:'If a line is drawn parallel to one side of a triangle intersecting the other two sides, it divides them in the same ratio (AD/DB = AE/EC).', r:'review' },
+  { id:'f3', sub:'Maths', f:'Section Formula for internal division (m₁ : m₂)?', b:'P(x, y) = ( (m₁x₂ + m₂x₁)/(m₁+m₂), (m₁y₂ + m₂y₁)/(m₁+m₂) ).', r:'review' },
+  { id:'f4', sub:'Maths', f:'3 Fundamental Trigonometric Identities?', b:'sin²θ + cos²θ = 1 | 1 + tan²θ = sec²θ | 1 + cot²θ = cosec²θ.', r:'review' },
+  { id:'f5', sub:'Maths', f:'Grouped Median & Mode Formulas?', b:'Median = l + [(n/2 − cf)/f]×h | Mode = l + [(f₁ − f₀)/(2f₁ − f₀ − f₂)]×h.', r:'review' },
+  { id:'f6', sub:'Science', f:'Mirror Formula, Lens Formula & Magnification?', b:'Mirror: 1/v + 1/u = 1/f, m = −v/u | Lens: 1/v − 1/u = 1/f, m = +v/u.', r:'review' },
+  { id:'f7', sub:'Science', f:'Chlor-Alkali Process Balanced Equation?', b:'2NaCl(aq) + 2H₂O(l) —elec→ 2NaOH(aq) + Cl₂(g)[anode] + H₂(g)[cathode].', r:'review' },
+  { id:'f8', sub:'Science', f:'Plaster of Paris & Bleaching Powder Formulas?', b:'POP: CaSO₄·½H₂O (from Gypsum at 373K) | Bleaching Powder: CaOCl₂.', r:'review' },
+  { id:'f9', sub:'Science', f:'Electric Power & Joule’s Law of Heating?', b:'P = VI = I²R = V²/R | H = I²Rt | 1 kWh = 3.6 × 10⁶ J.', r:'review' },
+  { id:'f10', sub:'Science', f:'Fleming’s Left-Hand vs Right-Hand Rule?', b:'Left-Hand: Force/Motion on current-carrying conductor (Motor). Right-Hand Thumb: Magnetic field around straight wire.', r:'review' },
+  { id:'f11', sub:'Science', f:'Mendel’s Monohybrid & Dihybrid F₂ Phenotypic Ratios?', b:'Monohybrid = 3:1 (Genotypic 1:2:1) | Dihybrid = 9:3:3:1.', r:'review' },
+  { id:'f12', sub:'SST', f:'3 INC Sessions for 2-Mark History Map?', b:'Calcutta (Sep 1920), Nagpur (Dec 1920), Madras (1927).', r:'review' },
+  { id:'f13', sub:'SST', f:'Key Indian National Movement Map Centres?', b:'Champaran (Indigo), Kheda (Peasant), Ahmedabad (Cotton Mill), Amritsar (Jallianwala), Chauri Chaura, Dandi (Salt March).', r:'review' },
+  { id:'f14', sub:'SST', f:'Treaty of Vienna (1815) Host & Objective?', b:'Hosted by Austrian Chancellor Duke Metternich; restored Bourbon dynasty & conservative order in Europe.', r:'review' },
+  { id:'f15', sub:'SST', f:'4 Major Dams for Geography Map?', b:'Salal (J&K), Bhakra Nangal (HP/PB), Tehri (UK), Rana Pratap Sagar (RJ), Sardar Sarovar (GJ), Hirakud (Odisha), Nagarjuna Sagar (TG/AP), Tungabhadra (KA).', r:'review' },
+  { id:'f16', sub:'SST', f:'3 Lists of Indian Federalism?', b:'Union List (Defence, Banking), State List (Police, Agriculture), Concurrent List (Education, Forest).', r:'review' },
+  { id:'f17', sub:'SST', f:'Organized vs Unorganized Sector Key Difference?', b:'Organized: Registered, fixed hours, job security, paid leave/PF. Unorganized: Low irregular pay, no job security.', r:'review' },
+  { id:'f18', sub:'English', f:'Formal Letter Exact CBSE Format Order?', b:'Sender’s Address → Date → Receiver’s Address → Subject → Salutation → Body (3 paras) → Complimentary Close (Yours sincerely/truly) → Name.', r:'review' },
+  { id:'f19', sub:'English', f:'Analytical Paragraph Structure (100–120 words)?', b:'Single cohesive paragraph: Topic sentence (what chart shows) → Key trends/comparisons with exact data → Concluding summary. Zero personal opinion.', r:'review' },
+  { id:'f20', sub:'English', f:'Reported Speech Tense Shifts?', b:'Simple Present → Simple Past | Present Cont → Past Cont | Present Perf → Past Perf | Will → Would | Can → Could.', r:'review' },
+  { id:'f21', sub:'English', f:'Central Theme of "The Ball Poem" (John Berryman)?', b:'Epistemology of loss: learning to accept irreversible loss and stand up with responsibility in a world of possessions.', r:'review' },
+  { id:'f22', sub:'English', f:'Bholi’s Transformation Climax?', b:'Refused to marry greedy Bishamber Nath over dowry, choosing self-respect and teaching at her village school.', r:'review' },
+  { id:'f23', sub:'IT', f:'5 Types of Styles in LibreOffice Writer?', b:'Page, Paragraph, Character, Frame, List (plus Table styles).', r:'review' },
+  { id:'f24', sub:'IT', f:'Relative vs Absolute Hyperlink in LibreOffice Calc?', b:'Relative: stops working only if both start & target move relative to each other. Absolute: full path; breaks if target moves.', r:'review' },
+  { id:'f25', sub:'IT', f:'4 Basic SQL Commands (DDL & DML)?', b:'CREATE TABLE, INSERT INTO, SELECT ... FROM ... WHERE, UPDATE ... SET, DELETE FROM.', r:'review' },
+  { id:'f26', sub:'IT', f:'What is Referential Integrity in DBMS?', b:'Ensures Foreign Key value in child table must match an existing Primary Key value in parent table (no orphan records).', r:'review' },
+  { id:'f27', sub:'IT', f:'3 Types of Workplace Hazards (Unit 4)?', b:'Physical (slips, electrical, fire), Chemical, Biological, and Ergonomic (poor posture, eye strain).', r:'review' },
+  { id:'f28', sub:'Odia', f:'Chhanda (ଛନ୍ଦ) — Dandi Brutaa vs Natabani?', b:'ଦାଣ୍ଡିବୃତ୍ତ: ଅସମାନ ଅକ୍ଷର ବିଶିଷ୍ଟ (ସାରଳା ମହାଭାରତ) | ନଟବାଣୀ: ପ୍ରତି ପାଦରେ ୧୨ ଅକ୍ଷର।', r:'review' },
+  { id:'f29', sub:'Odia', f:'Alankara (ଅଳଙ୍କାର) — Anuprasa vs Upama?', b:'ଅନୁପ୍ରାସ: ସମାନ ବ୍ୟଞ୍ଜନ ବର୍ଣ୍ଣର ବାରମ୍ବାର ଆବୃତ୍ତି | ଉପମା: ଦୁଇଟି ଭିନ୍ନ ବସ୍ତୁ ମଧ୍ୟରେ ସମାନ ଧର୍ମର ତୁଳନା (ଯଥା, ପରି, ସମ)।', r:'review' },
+  { id:'f30', sub:'Odia', f:'Patra Likhana (ପତ୍ର ଲିଖନ) Format Rule?', b:'ଡାହାଣ ପାଖରେ ସ୍ଥାନ ଓ ତାରିଖ → ବାମ ପାଖରେ ସମ୍ବୋଧନ → ବିଷୟବସ୍ତୁ (୨-୩ ପାରା) → ଡାହାଣ ତଳେ ଇତି (ଆପଣଙ୍କର ବିଶ୍ୱସ୍ତ/ସ୍ନେହର)।', r:'review' }
+];
+
+const BLURTS = {
+  Maths:['Euclid / Prime Factorisation HCF×LCM','Quadratic Formula & Discriminant','AP nth term & Sum Sn','BPT & AA/SAS/SSS Similarity','Distance, Section & Midpoint','sin/cos/tan 0°–90° Table','3 Trig Identities','Circle Tangent Theorems 10.1 & 10.2','Sector Area & Arc Length','Cone/Cylinder/Sphere CSA, TSA, Vol'],
+  Science:['5 Types of Chemical Reactions','pH Scale & 5 Salt Formulas','Reactivity Series & Thermit Rxn','Ethanol & Ethanoic Acid Rxns','Photosynthesis & Aerobic/Anaerobic','Nephron & Human Heart Flow','Mirror & Lens Formulas + Sign Rules','Myopia & Hypermetropia Corrections','Ohm’s Law, Series/Parallel & Power','10% Energy Law & Ozone Depletion'],
+  SST:['1815 Vienna, 1848 Revolutions, Unifications','1919–1932 India Timeline & INC Maps','Print Culture: Gutenberg to Vernacular','6 Soil Types & Major Crops','4 Dams + Nuclear/Thermal Plants Map','Coal/Iron Ore + Iron-Steel/Ports Map','Belgium vs Sri Lanka Power Sharing','3 Lists & Decentralisation (1992)','5 Functions & Reforms of Political Parties','RBI, Formal vs Informal Credit & SHGs'],
+  English:['Formal Letter 7-Part Format','Analytical Paragraph Checklist','Tenses & Subject-Verb Rules','Reported Speech Conversions','Modals & Determiners','First Flight Prose Authors & Themes','First Flight Poems & Poetic Devices','Footprints Characters & Morals','Extract-Based Inference Strategy','6-Mark Comparative Answer Frame'],
+  Odia:['Sarala, Jaugika & Jatila Bakya','Rudhi (Kriyahina, Kriyayukta, Tulanatmaka)','Lokabani 10 High-Yield Proverbs','Nabakshyari & Natabani Chhanda','Anuprasa, Yamaka, Upama, Rupaka','Sahitya Sindhu Gadya Authors','Sahitya Sindhu Padya Authors','Galpa & Ekankika Key Characters','Patra / Darakhasta Exact Format','Rachana Intro-Body-Conclusion Flow'],
+  IT:['7 Cs of Communication','Stress Management & Self-Awareness','Writer: Styles, Images, TOC, Templates','Calc: Consolidate, Subtotals, Goal Seek','Calc: Macros & Sharing Spreadsheets','Base: Primary vs Foreign Key','Base: 1-to-1, 1-to-Many, Many-to-Many','SQL: SELECT, WHERE, ORDER BY, UPDATE','Fire Classes & Extinguisher Types','Ergonomics & Evacuation Protocol']
+};
+
+const FORM_VAULT = {
+  Maths: `<strong>Algebra & Real Numbers:</strong> HCF(a,b)×LCM(a,b)=a×b | α+β=−b/a, αβ=c/a | AP: a_n=a+(n−1)d, S_n=(n/2)[2a+(n−1)d].<br><br><strong>Geometry & Coord:</strong> BPT: AD/DB=AE/EC | Tangent ⊥ Radius | Tangents from external point are equal | Dist=√[(x₂−x₁)²+(y₂−y₁)²].<br><br><strong>Trig & Mensuration:</strong> sin²θ+cos²θ=1, sec²θ−tan²θ=1, cosec²θ−cot²θ=1 | Frustum deleted! Focus on Cone (πrl, ⅓πr²h), Cylinder (2πrh, πr²h), Sphere (4πr², 4/3πr³), Hemisphere (2πr², 3πr², 2/3πr³).<br><br><strong>Statistics:</strong> 3 Median = Mode + 2 Mean.`,
+  Science: `<strong>Chemistry Equations:</strong><br>• 2FeSO₄ —Δ→ Fe₂O₃ + SO₂ + SO₃ (Green→Brown)<br>• 2Pb(NO₃)₂ —Δ→ 2PbO + 4NO₂(brown fumes) + O₂<br>• Fe₂O₃ + 2Al → 2Fe + Al₂O₃ + Heat (Thermit)<br>• CH₃COOH + C₂H₅OH —H₂SO₄→ CH₃COOC₂H₅ + H₂O (Esterification)<br><br><strong>Physics Formulas & Sign Convention:</strong><br>• u is ALWAYS negative. Focal length f: Concave (−), Convex (+).<br>• Mirror: 1/v + 1/u = 1/f | Lens: 1/v − 1/u = 1/f | Power P = 1/f(m) [Dioptre].<br>• V = IR | R = ρl/A | P = VI = I²R = V²/R | H = I²Rt.`,
+  SST: `<strong>History Must-Know Dates:</strong> 1789 French Rev | 1815 Treaty of Vienna | 1848 Liberal Rev | 1861 Italy / 1871 Germany Unified | 1915 Gandhi returns | 1919 Rowlatt & Jallianwala | 1920 NCM | 1922 Chauri Chaura | 1928 Simon Comm | 1929 Lahore Purna Swaraj | 1930 Dandi March | 1931 Gandhi-Irwin | 1932 Poona Pact.<br><br><strong>5-Mark Map Work Checklist:</strong><br>• <em>History (2M):</em> Calcutta (Sep 1920), Nagpur (Dec 1920), Madras (1927), Champaran, Kheda, Ahmedabad, Amritsar, Chauri Chaura, Dandi.<br>• <em>Geography (3M):</em> Major Dams (Bhakra, Tehri, Hirakud, Sardar Sarovar, Salal, Tungabhadra), Coal/Iron/Oil (Digboi, Mumbai High, Bailadila, Raniganj), Nuclear/Thermal (Narora, Tarapur, Kalpakkam, Namrup), Ports (Kandla, Mumbai, Marmagao, Kochi, Tuticorin, Chennai, Vizag, Paradip, Haldia) & Airports.`,
+  English: `<strong>Formal Letter (5M):</strong> Sender’s Address → Date (e.g. 26 February 2027) → Receiver’s Designation & Address → Subject (1 crisp line) → Sir/Madam → Para 1 (Purpose) + Para 2 (Details/Causes) + Para 3 (Action/Conclusion) → Yours sincerely/truly → Name.<br><br><strong>Analytical Paragraph (5M):</strong> 100–120 words, 1 paragraph. Use comparison phrases: <em>in contrast to, surged sharply, remained steady, accounted for the highest share</em>. Never add personal opinions.<br><br><strong>Grammar Traps:</strong> Each/Every/Either/Neither + Singular Verb; Tense consistency in Reported Speech.`,
+  Odia: `<strong>Byakarana Quick Rules (10M):</strong><br>• <em>Bakya:</em> Sarala (1 finite verb), Jaugika (linked by ଓ, କିନ୍ତୁ, ଅଥବା), Jatila (ଯେ...ସେ, ଯଦି...ତେବେ).<br>• <em>Chhanda:</em> Nabakshyari (9 syllables/line), Natabani (12), Bangalashri (20), Chokhi (29+29+9+13).<br>• <em>Alankara:</em> Anuprasa (consonant repeat), Yamaka (same word, diff meaning), Upama (simile: ପରି/ସମ), Rupaka (metaphor).<br><br><strong>Writing (12M):</strong> Clean handwriting, clear paragraphs, quote 1 relevant proverb in Rachana.`,
+  IT: `<strong>LibreOffice Writer (8M):</strong> Styles (F11), Fill Format Mode, Insert → Table of Contents, File → Templates, Track Changes.<br><br><strong>LibreOffice Calc (10M):</strong> Data → Consolidate, Data → Subtotals, Tools → Scenarios, Tools → Goal Seek, Tools → Macros → Record Macro.<br><br><strong>LibreOffice Base & SQL (12M):</strong><br>• <code>SELECT * FROM Student WHERE Marks >= 95 ORDER BY Name ASC;</code><br>• <code>UPDATE Student SET Marks = 98 WHERE RollNo = 1;</code><br>• <code>DELETE FROM Student WHERE RollNo = 5;</code><br>• Primary Key (Unique + Not Null) vs Foreign Key (Links tables).`
+};
+
+const LOGISTICS = [
+  'Internal Assessment & Practicals Window: Jan 1 – Feb 13, 2027 (Lock 20/20 & 50/50!)',
+  'Collect & laminate/photocopy Official CBSE Admit Card (verify Name, Roll No, 6 Subjects)',
+  'Reach Exam Centre by 9:30 AM (Gates close 10:00 AM; Reading Time 10:15–10:30 AM)',
+  'Transparent pouch ONLY: 3 Blue Ball/Gel Pens, Pencil, Eraser, Ruler, Geometry Box',
+  'Zero prohibited items: No smartwatches, calculators, mobile phones, or printed slips',
+  'Use 10:15–10:30 AM Reading Time to pick internal choices & plan Section E/D first',
+  'Verify Odia (Feb 27) & IT 402 (Feb 24) pre-finished before Feb 10'
+];
+
+// ============================================================================
+// 3. STATE MANAGEMENT & HYDRATION
+// ============================================================================
+function isoAdd(d) { const x=new Date(); x.setDate(x.getDate()+d); return x.toISOString().slice(0,10); }
+
+function getDefaultDayIndex() {
+  const todayIso = new Date().toISOString().slice(0,10);
+  const found = ROADMAP.find(r => r.iso === todayIso);
+  return found ? found.day : 1;
+}
+
+function defState() {
+  const days = {};
+  ROADMAP.forEach(r => {
+    days[r.day] = { done:false, loop:[false,false,false,false,false], gate:[false,false,false,false,false], cDone:Array(7).fill(false), hrs:'', qs:'', sets:'', slp:'' };
+  });
+  const syl = {};
+  Object.values(SUBJECTS).forEach(s => {
+    s.chapters.forEach((ch, idx) => {
+      syl[`${s.key}_${idx}`] = { sub:s.key, name:ch[0], tier:ch[1], ncert:false, pyq:false, cbq:false, writ:false, weak:false };
+    });
+  });
+  return {
+    theme:'dark', activeTab:'exec', activeDay:getDefaultDayIndex(), cdTarget:'start',
+    schedMode:'leave', strict:true, disc:100, extraDays:[],
+    days, syl,
+    cbqAns:{},
+    errors:[
+      { id:1, sub:'Maths', tag:'STEP', ch:'Triangles (BPT)', txt:'Forgot to write "Given, To Prove, Construction" before BPT proof — costs 1 full step mark!', d1:false, d3:false, d7:false, due:isoAdd(0) },
+      { id:2, sub:'Science', tag:'CON', ch:'Light', txt:'Used +u instead of −u in concave mirror formula. Object distance u is ALWAYS negative!', d1:false, d3:false, d7:false, due:isoAdd(0) }
+    ],
+    cards:JSON.parse(JSON.stringify(FLASHCARDS)),
+    papers:[],
+    sim:{ math:[76,20], sci:[76,20], it:[48,50], eng:[76,20], odia:[75,20], sst:[77,20] },
+    log:LOGISTICS.map(()=>false),
+    strikes:[]
+  };
+}
+
+function hydrate(raw) {
+  const d = defState();
+  if (!raw || typeof raw !== 'object') return d;
+  const out = { ...d, ...raw };
+  out.extraDays = Array.isArray(raw.extraDays) ? raw.extraDays : [];
+  out.days = { ...d.days };
+  if (raw.days) Object.keys(raw.days).forEach(k => { out.days[k] = { ...(d.days[k]||{done:false,loop:[false,false,false,false,false],gate:[false,false,false,false,false],cDone:Array(7).fill(false),hrs:'',qs:'',sets:'',slp:''}), ...raw.days[k] }; });
+  out.syl = { ...d.syl, ...(raw.syl||{}) };
+  out.sim = { ...d.sim, ...(raw.sim||{}) };
+  if (!Array.isArray(out.errors)) out.errors = d.errors;
+  if (!Array.isArray(out.cards)) out.cards = d.cards;
+  if (!Array.isArray(out.papers)) out.papers = [];
+  if (!Array.isArray(out.strikes)) out.strikes = [];
+  if (!Array.isArray(out.log)) out.log = d.log;
+  return out;
+}
+
+let S = (() => {
+  try { const r = SafeStorage.get(STORE_KEY); return r ? hydrate(JSON.parse(r)) : defState(); }
+  catch(e) { return defState(); }
+})();
+
+function save() { SafeStorage.set(STORE_KEY, JSON.stringify(S)); updateTopBar(); }
+function toast(m) { const e=document.getElementById('toast'); if(!e)return; e.textContent=m; e.classList.add('show'); clearTimeout(window._tt); window._tt=setTimeout(()=>e.classList.remove('show'),2600); }
+function openSheet() { document.getElementById('more-sheet').classList.add('open'); }
+function closeSheet() { document.getElementById('more-sheet').classList.remove('open'); }
+function toggleTheme() { S.theme = S.theme==='dark'?'light':'dark'; applyTheme(); save(); }
+function applyTheme() { document.documentElement.setAttribute('data-theme', S.theme||'dark'); document.getElementById('hdr-thm').innerHTML = S.theme==='dark'?'&#9788;':'&#9790;'; }
+
+// ============================================================================
+// 4. WEB AUDIO ENGINE (OFFLINE FOCUS SYNTHESIZER)
+// ============================================================================
+let aCtx=null, aN1=null, aN2=null, aGain=null, aVol=0.30;
+function unlockAudio() { if(!aCtx) aCtx=new (window.AudioContext||window.webkitAudioContext)(); if(aCtx.state==='suspended') aCtx.resume(); }
+function beep(bad) {
+  try {
+    unlockAudio(); const o=aCtx.createOscillator(), g=aCtx.createGain();
+    o.connect(g); g.connect(aCtx.destination); o.type=bad?'sawtooth':'sine';
+    o.frequency.value=bad?220:660; g.gain.setValueAtTime(0.09,aCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001,aCtx.currentTime+0.25);
+    o.start(); o.stop(aCtx.currentTime+0.25);
+  } catch(e){}
+}
+function setAudio(m) {
+  try { if(aN1){aN1.stop();aN1.disconnect();} if(aN2){aN2.stop();aN2.disconnect();} } catch(e){}
+  aN1=null; aN2=null;
+  document.getElementById('hdr-aud-btn').className = m==='off' ? 'btn btn-sm' : 'btn btn-sm p-em';
+  if(m==='off') return;
+  try {
+    unlockAudio(); aGain=aCtx.createGain(); aGain.gain.value=aVol*0.18; aGain.connect(aCtx.destination);
+    if(m==='hum') {
+      const o1=aCtx.createOscillator(), o2=aCtx.createOscillator();
+      o1.frequency.value=180; o2.frequency.value=220; o1.connect(aGain); o2.connect(aGain);
+      o1.start(); o2.start(); aN1=o1; aN2=o2;
+    } else {
+      const sz=aCtx.sampleRate*2, buf=aCtx.createBuffer(1,sz,aCtx.sampleRate), d=buf.getChannelData(0);
+      let last=0;
+      for(let i=0;i<sz;i++) {
+        const w=Math.random()*2-1;
+        d[i] = m==='brown' ? (last=(last+0.02*w)/1.02)*3 : m==='rain' ? (last=(last+0.08*w)/1.08)*1.6 : w*0.22;
+      }
+      const s=aCtx.createBufferSource(); s.buffer=buf; s.loop=true; s.connect(aGain); s.start(); aN1=s;
+    }
+    toast('Focus Audio: ' + m.toUpperCase());
+  } catch(e){ toast('Tap again to enable audio'); }
+}
+function setAudioVol(v){ aVol=Number(v)/100; document.getElementById('aud-vlbl').textContent=v+'%'; if(aGain) aGain.gain.value=aVol*0.18; }
+
+// ============================================================================
+// 5. TOP BAR, READINESS & NAVIGATION
+// ============================================================================
+function calcReadiness() {
+  const chs = Object.values(S.syl);
+  const sylP = chs.length ? (chs.reduce((a,c)=>a+(c.ncert?1:0)+(c.pyq?1:0)+(c.cbq?1:0)+(c.writ?1:0),0) / (chs.length*4))*100 : 0;
+  const errP = S.errors.length ? (S.errors.filter(e=>e.d1&&e.d3&&e.d7).length / S.errors.length)*100 : 100;
+  const papP = S.papers.length ? Math.min(100, S.papers.reduce((a,p)=>a+p.pct,0)/S.papers.length) : 0;
+  const daysP = Math.min(100, (Object.values(S.days).filter(x=>x&&x.done).length / 50)*100);
+  return Math.round(sylP*0.40 + papP*0.25 + errP*0.15 + daysP*0.10 + S.disc*0.10);
+}
+function updateTopBar() {
+  const hd = document.getElementById('hdr-day'); if(hd) hd.value = S.activeDay;
+  document.getElementById('cd-sel').value = S.cdTarget || 'start';
+  document.getElementById('hdr-ready').textContent = calcReadiness() + '%';
+  const d = document.getElementById('hdr-disc'); d.textContent = S.disc;
+  d.style.color = S.disc>=85?'var(--emerald)':S.disc>=65?'var(--amber)':'var(--rose)';
+  const st = document.getElementById('hdr-store');
+  st.textContent = SafeStorage.isFallback() ? 'Mem Mode' : 'Saved';
+  st.className = SafeStorage.isFallback() ? 'pill p-am' : 'pill p-em';
+}
+function tickClocks() {
+  const tgt = EXAM_DATES[S.cdTarget] || EXAM_DATES.start;
+  const diff = tgt.ms - Date.now(), cd = document.getElementById('hdr-cd');
+  if(diff <= 0) cd.textContent = 'EXAM LIVE';
+  else {
+    const d=Math.floor(diff/86400000), h=Math.floor((diff%86400000)/3600000), m=Math.floor((diff%3600000)/60000);
+    cd.textContent = `${String(d).padStart(2,'0')}d ${String(h).padStart(2,'0')}h ${String(m).padStart(2,'0')}m`;
+  }
+  const lc = document.getElementById('live-clk');
+  if(lc) lc.textContent = new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false});
+  if(tRun) tmrSync();
+  if(exm.run) exmSync();
+  if(bRun) blurtSync();
+}
+function goTab(t) {
+  S.activeTab = t;
+  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));
+  const el = document.getElementById('tab-'+t); if(el) el.classList.add('active');
+  document.querySelectorAll('.nav-btn,.bnav-btn').forEach(b=>b.classList.toggle('active', b.dataset.t===t));
+  if(['err','recall','mock','vault'].includes(t)) document.getElementById('bnav-more').classList.add('active');
+  if(t==='exec') renderExec(); if(t==='road') renderRoad(); if(t==='syl') renderSyl();
+  if(t==='cbq') { renderCBQ(); renderAudit(); } if(t==='err') renderErr();
+  if(t==='recall'){ renderFC(); renderBlurt(); } if(t==='mock') renderAnalytics(); if(t==='vault') renderVault();
+  save();
+}
+function toggleDrawer(w) {
+  ['form','sim','audio'].forEach(k=>{ if(k!==w) document.getElementById('drawer-'+k).classList.remove('open'); });
+  const d = document.getElementById('drawer-'+w);
+  d.classList.toggle('open');
+  if(w==='form' && d.classList.contains('open')) renderFormVault();
+  if(w==='sim' && d.classList.contains('open')) renderSim();
+}
+document.addEventListener('keydown', e => {
+  if(['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)) return;
+  const ts=['exec','road','syl','cbq','err','recall','mock','vault'];
+  if(e.key>='1'&&e.key<='8') goTab(ts[Number(e.key)-1]);
+  else if(e.key.toLowerCase()==='f') toggleDrawer('form');
+  else if(e.key.toLowerCase()==='p') toggleDrawer('sim');
+  else if(e.key.toLowerCase()==='a') toggleDrawer('audio');
+  else if(e.key==='Escape') document.querySelectorAll('.drawer,.modal-bg,.sheet-bg').forEach(x=>x.classList.remove('open'));
+});
+
+// ============================================================================
+// 6. MODULE 1: TODAY'S EXECUTION ENGINE
+// ============================================================================
+let tRemMs=45*60000, tEndMs=0, tRun=false;
+function allDaysList() { return [...ROADMAP, ...(S.extraDays||[])]; }
+function getDayInfo(d) { return allDaysList().find(x=>x.day===d) || ROADMAP[0]; }
+function addCustomDay() {
+  const n = 71 + (S.extraDays||[]).length + 1;
+  S.extraDays.push({ day:n, phase:5, date:'Custom', subj:'Custom', title:`Custom Revision Day #${n}`, out:'Custom Board Revision' });
+  S.days[n] = { done:false, loop:[false,false,false,false,false], gate:[false,false,false,false,false], cDone:Array(7).fill(false), hrs:'', qs:'', sets:'', slp:'' };
+  S.activeDay = n; save(); boot(); toast(`Added Custom Day ${n}`);
+}
+function setActiveDay(d) { S.activeDay=Math.max(1,d||1); if(tRun) tmrPause(); renderExec(); save(); }
+function setSchedMode(m) { S.schedMode=m; save(); renderExec(); }
+function toggleStrict() { S.strict=!S.strict; renderExec(); save(); }
+function tmrSet(m) { if(tRun) tmrPause(); tRemMs=Math.max(1,m)*60000; tmrDraw(); }
+function tmrReset() { if(tRun) tmrPause(); tRemMs=45*60000; document.getElementById('tmr-st').textContent='STANDBY • TAB SWITCH / BLUR = -5 STRIKE'; document.getElementById('tmr-st').style.color='var(--muted)'; tmrDraw(); }
+function tmrStart() {
+  if(tRemMs<=0) tRemMs=45*60000;
+  tEndMs=Date.now()+tRemMs; tRun=true;
+  document.getElementById('btn-ts').style.display='none'; document.getElementById('btn-tp').style.display='inline-flex';
+  document.getElementById('tmr-st').textContent=S.strict?'LOCKED & RUNNING • ZERO DISTRACTIONS':'RUNNING (STRICT LOCK OFF)';
+  document.getElementById('tmr-st').style.color='var(--cyan)'; tmrSync();
+}
+function tmrPause() {
+  if(tRun) tRemMs=Math.max(0,tEndMs-Date.now()); tRun=false;
+  document.getElementById('btn-ts').style.display='inline-flex'; document.getElementById('btn-tp').style.display='none';
+  document.getElementById('tmr-st').textContent='PAUSED'; document.getElementById('tmr-st').style.color='var(--amber)'; tmrDraw();
+}
+function tmrSync() { tRemMs=Math.max(0,tEndMs-Date.now()); tmrDraw(); if(tRemMs<=0){ tmrPause(); beep(false); toast('Focus Block Complete!'); } }
+function tmrDraw() {
+  const s=Math.ceil(tRemMs/1000), h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sc=s%60;
+  document.getElementById('tmr-disp').textContent=`${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(sc).padStart(2,'0')}`;
+}
+function tmrDone() { if(tRun) tmrPause(); beep(false); toast('Focus Block Logged!'); }
+
+function logBreach(trigger) {
+  if(!tRun || !S.strict) return;
+  tmrPause(); beep(true); S.disc = Math.max(0, S.disc - 5);
+  S.strikes.unshift({ t:new Date().toLocaleString(), d:S.activeDay, c:trigger, p:-5 });
+  document.getElementById('breach-bar').classList.add('show');
+  save();
+}
+document.addEventListener('visibilitychange', ()=>{ if(document.hidden) logBreach('Tab Switched'); });
+window.addEventListener('blur', ()=>{ if(tRun && S.strict && !document.hidden) logBreach('Window Focus Lost'); });
+
+function saveMetrics() {
+  const d = S.days[S.activeDay];
+  d.hrs = document.getElementById('dm-hrs').value;
+  d.qs = document.getElementById('dm-qs').value;
+  d.sets = document.getElementById('dm-sets').value;
+  d.slp = document.getElementById('dm-slp').value;
+  save(); checkMetricWarns();
+}
+function checkMetricWarns() {
+  const d = S.days[S.activeDay], w = [];
+  if(d.slp && parseFloat(d.slp) < 7) w.push('SLEEP DEFICIT (<7h): Memory consolidation drops sharply below 7h.');
+  if(d.hrs && parseFloat(d.hrs) >= 4 && (!d.qs || parseInt(d.qs,10) < 5)) w.push('PASSIVE READING ALERT: 4+ hrs studied with <5 written questions! Boards reward written speed.');
+  const box = document.getElementById('metric-warn');
+  box.style.display = w.length ? 'block' : 'none';
+  box.innerHTML = '<strong>&#9888; SMART GUARD:</strong> ' + w.join(' &bull; ');
+}
+function lockDay() {
+  const d = S.days[S.activeDay]; d.done = true; S.disc = Math.min(100, S.disc + 2); beep(false);
+  const maxD = 71 + (S.extraDays||[]).length;
+  if(S.activeDay < maxD) S.activeDay++;
+  save(); renderExec(); toast('Day Locked! Advanced to Day ' + S.activeDay);
+}
+function renderExec() {
+  const info = getDayInfo(S.activeDay), d = S.days[S.activeDay];
+  document.getElementById('ex-date').textContent = `DAY ${info.day} / 71 • ${info.date} • PHASE ${info.phase}`;
+  document.getElementById('ex-title').textContent = `${info.subj} — ${info.title}`;
+  document.getElementById('ex-sub').textContent = `Non-Negotiable Output: ${info.out}`;
+  document.getElementById('ex-locked').style.display = d.done ? 'inline-flex' : 'none';
+
+  const lc = d.loop.filter(Boolean).length;
+  document.getElementById('loop-pct').textContent = `${lc} / 5 STEPS`;
+  document.getElementById('loop-bar').innerHTML = LOOP_STEPS.map((st,i)=>`
+    <div class="loop-step ${d.loop[i]?'done':''}" onclick="S.days[S.activeDay].loop[${i}]=!S.days[S.activeDay].loop[${i}];save();renderExec()">
+      <div class="loop-step-n">${st.lbl} ${d.loop[i]?'&#10003;':''}</div>
+      <div style="font-size:10.5px;color:var(--dim);margin-top:2px;">${st.sub}</div>
+    </div>`).join('');
+
+  document.getElementById('strict-sw').classList.toggle('on', S.strict);
+  document.getElementById('sch-btn').className = S.schedMode==='school' ? 'btn btn-cyan btn-sm' : 'btn btn-sm';
+  document.getElementById('hol-btn').className = S.schedMode==='leave' ? 'btn btn-cyan btn-sm' : 'btn btn-sm';
+  const sched = S.schedMode==='school' ? SCHED_SCHOOL : SCHED_LEAVE;
+  const hr = new Date().getHours() + new Date().getMinutes()/60;
+  document.getElementById('circ-list').innerHTML = sched.map((c,i)=>{
+    const live = c.sH<c.eH ? (hr>=c.sH && hr<c.eH) : (hr>=c.sH || hr<c.eH);
+    const done = d.cDone[i];
+    return `<div class="c-row ${done?'done':live?'live':''}" onclick="tmrSet(${c.m});toast('Timer set to ${c.m}m')">
+      <div><div class="mono" style="font-size:10px;font-weight:800;color:${done?'var(--emerald)':live?'var(--cyan)':'var(--amber)'};">${c.s} ${live?'• LIVE':''}</div>
+      <div style="font-size:12px;font-weight:700;${done?'text-decoration:line-through;color:var(--emerald);':''}">${c.n}</div></div>
+      <button class="btn btn-sm ${done?'btn-em':''}" style="min-height:28px;" onclick="event.stopPropagation();S.days[S.activeDay].cDone[${i}]=!S.days[S.activeDay].cDone[${i}];save();renderExec()">${done?'&#10003;':'Done'}</button>
+    </div>`;
+  }).join('');
+
+  const gc = d.gate.filter(Boolean).length;
+  document.getElementById('gate-cnt').textContent = `${gc} / 5`;
+  document.getElementById('gate-list').innerHTML = GATE_ITEMS.map((g,i)=>`
+    <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid ${d.gate[i]?'var(--emerald)':'var(--border)'};cursor:pointer;font-size:12px;">
+      <input type="checkbox" ${d.gate[i]?'checked':''} onchange="S.days[S.activeDay].gate[${i}]=!S.days[S.activeDay].gate[${i}];save();renderExec()" style="margin-top:2px;accent-color:var(--emerald);">
+      <span>${esc(g)}</span>
+    </label>`).join('');
+
+  document.getElementById('dm-hrs').value = d.hrs||'';
+  document.getElementById('dm-qs').value = d.qs||'';
+  document.getElementById('dm-sets').value = d.sets||'';
+  document.getElementById('dm-slp').value = d.slp||'';
+  checkMetricWarns();
+  tmrDraw();
+}
+
+// ============================================================================
+// 7. MODULE 2: 71-DAY MASTER WAR-PLAN
+// ============================================================================
+let rmPh = 'ALL';
+function setPh(p, btn) { rmPh=p; document.querySelectorAll('#ph-bar .btn').forEach(b=>b.classList.remove('btn-cyan')); if(btn) btn.classList.add('btn-cyan'); renderRoad(); }
+function renderRoad() {
+  const all = allDaysList(), doneCnt = all.filter(r=>S.days[r.day]&&S.days[r.day].done).length;
+  const pct = Math.round((doneCnt/Math.max(1,all.length))*100);
+  document.getElementById('rm-stat').textContent = `${doneCnt} / ${all.length} Days Locked (${pct}%)`;
+  document.getElementById('rm-pfill').style.width = pct + '%';
+  const list = rmPh==='ALL' ? all : all.filter(r=>r.phase===rmPh);
+  document.getElementById('rm-grid').innerHTML = list.map(r=>{
+    const dObj = S.days[r.day]||{done:false}, isAct = r.day===S.activeDay;
+    const pc = r.phase===1?'p-cyan':r.phase===2?'p-vi':r.phase===3?'p-am':r.phase===4?'p-em':'p-rs';
+    return `<div class="card" style="padding:11px;border-color:${dObj.done?'var(--emerald)':isAct?'var(--cyan)':'var(--border)'};background:${dObj.done?'var(--emerald-bg)':'var(--card)'};">
+      <div class="flex jcb aic g6" style="margin-bottom:5px;">
+        <span class="mono" style="font-size:11px;font-weight:800;color:${isAct?'var(--cyan)':'var(--strong)'};">DAY ${r.day} &bull; ${esc(r.date)}</span>
+        <span class="pill ${pc}" style="font-size:9.5px;padding:1px 6px;">P${r.phase}</span>
+      </div>
+      <div class="mono" style="font-size:10.5px;color:var(--amber);font-weight:700;margin-bottom:2px;">${esc(r.subj)}</div>
+      <div style="font-size:12.5px;font-weight:800;color:var(--strong);margin-bottom:3px;">${esc(r.title)}</div>
+      <div style="font-size:11px;color:var(--dim);margin-bottom:9px;">${esc(r.out)}</div>
+      <div class="flex jcb aic">
+        <label class="mono" style="font-size:10.5px;display:flex;align-items:center;gap:5px;cursor:pointer;">
+          <input type="checkbox" ${dObj.done?'checked':''} onchange="S.days[${r.day}].done=!S.days[${r.day}].done;save();renderRoad()" style="accent-color:var(--emerald);"> Done
+        </label>
+        <button class="btn btn-sm ${isAct?'btn-cyan':''}" style="min-height:28px;" onclick="setActiveDay(${r.day});goTab('exec')">${isAct?'ACTIVE':'Load Today &rarr;'}</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+// ============================================================================
+// 8. MODULE 3: 6-SUBJECT SYLLABUS, WEIGHTAGE & NCERT MASTERY MATRIX
+// ============================================================================
+let actSub = 'math';
+function togCh(k, f) { if(!S.syl[k]) return; S.syl[k][f] = !S.syl[k][f]; save(); renderSyl(); }
+function renderSyl() {
+  const entries = Object.entries(S.syl);
+  const weakList = entries.filter(([,v])=>v.weak).sort((a,b)=>({S:1,A:2,B:3}[a[1].tier]-{S:1,A:2,B:3}[b[1].tier]));
+  document.getElementById('triage-cnt').textContent = `${weakList.length} Urgent Leftover`;
+  document.getElementById('triage-list').innerHTML = weakList.length ? weakList.map(([k,v])=>`
+    <button class="btn btn-sm p-rs" style="min-height:28px;" onclick="actSub='${v.sub}';renderSyl()">[TIER ${v.tier}] ${SUBJECTS[v.sub].name.split(' ')[0]}: ${esc(v.name)} &rarr;</button>
+  `).join('') : `<span class="mono" style="font-size:11px;color:var(--emerald);">Zero leftover/weak chapters flagged! Mark any tough chapter "Weak" below to prioritize it here.</span>`;
+
+  const totChecks = entries.reduce((a,[,v])=>a+(v.ncert?1:0)+(v.pyq?1:0)+(v.cbq?1:0)+(v.writ?1:0),0);
+  const ovPct = Math.round((totChecks / Math.max(1, entries.length*4))*100);
+  document.getElementById('syl-ov').textContent = `Overall 6-Subject Mastery: ${ovPct}%`;
+
+  document.getElementById('syl-tabs').innerHTML = Object.values(SUBJECTS).map(s=>`
+    <button class="btn btn-sm ${actSub===s.key?'btn-cyan':''}" onclick="actSub='${s.key}';renderSyl()">${s.name.split(' ')[0]} (${s.code})</button>
+  `).join('');
+
+  const s = SUBJECTS[actSub];
+  const sCh = entries.filter(([,v])=>v.sub===actSub);
+  const sPct = Math.round((sCh.reduce((a,[,v])=>a+(v.ncert?1:0)+(v.pyq?1:0)+(v.cbq?1:0)+(v.writ?1:0),0) / Math.max(1, sCh.length*4))*100);
+  const daysLeft = Math.max(0, Math.ceil((EXAM_DATES[actSub].ms - Date.now())/86400000));
+  const gapCls = (actSub==='odia'||actSub==='it') ? 'p-rs' : 'p-em';
+  document.getElementById('syl-hdr-card').innerHTML = `
+    <div class="flex fwrap aic jcb g8 mb12">
+      <div>
+        <div style="font-size:15px;font-weight:800;color:var(--strong);">${s.name} (${s.code}) &bull; ${s.maxT} Theory + ${s.maxI} Int/Prac</div>
+        <div style="font-size:11.5px;color:var(--dim);margin-top:2px;">${s.weight}</div>
+      </div>
+      <div class="flex fwrap g6">
+        <span class="pill p-am mono">${s.date} (${daysLeft}d left)</span>
+        <span class="pill ${gapCls} mono">${s.gap}</span>
+        <span class="pill p-cyan mono">Mastery: ${sPct}%</span>
+      </div>
+    </div>
+    <div class="pbar"><div class="pfill" style="width:${sPct}%;background:linear-gradient(90deg,var(--cyan),var(--emerald));"></div></div>`;
+
+  document.getElementById('syl-ch-grid').innerHTML = sCh.map(([k,v])=>{
+    const done4 = v.ncert && v.pyq && v.cbq && v.writ;
+    const tCls = v.tier==='S'?'p-rs':v.tier==='A'?'p-am':'p-cyan';
+    return `<div class="card" style="padding:11px;border-color:${done4?'var(--emerald)':v.weak?'var(--rose)':'var(--border)'};background:${done4?'var(--emerald-bg)':'var(--card)'};">
+      <div class="flex jcb aic g6 mb12">
+        <span style="font-size:12.5px;font-weight:800;color:var(--strong);">${esc(v.name)}</span>
+        <span class="pill ${tCls}" style="font-size:9.5px;padding:1px 6px;">TIER ${v.tier}</span>
+      </div>
+      <div class="flex fwrap g6">
+        <button class="btn btn-sm ${v.ncert?'btn-em':''}" style="min-height:28px;font-size:10px;" onclick="togCh('${k}','ncert')">NCERT ${v.ncert?'&#10003;':''}</button>
+        <button class="btn btn-sm ${v.pyq?'btn-cyan':''}" style="min-height:28px;font-size:10px;" onclick="togCh('${k}','pyq')">PYQ ${v.pyq?'&#10003;':''}</button>
+        <button class="btn btn-sm ${v.cbq?'btn-vi':''}" style="min-height:28px;font-size:10px;" onclick="togCh('${k}','cbq')">CBQ ${v.cbq?'&#10003;':''}</button>
+        <button class="btn btn-sm ${v.writ?'btn-am':''}" style="min-height:28px;font-size:10px;" onclick="togCh('${k}','writ')">Written ${v.writ?'&#10003;':''}</button>
+        <button class="btn btn-sm ${v.weak?'btn-rs':''}" style="min-height:28px;font-size:10px;margin-left:auto;" onclick="togCh('${k}','weak')">${v.weak?'Leftover/Weak &#9888;':'Flag Weak'}</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+// ============================================================================
+// 9. MODULE 4: COMPETENCY (50% CBQ) & LIVE 3-HR BOARD EXAM SIMULATOR
+// ============================================================================
+let cbqIdx = 0;
+function setM4(m) {
+  document.getElementById('m4-cbq').style.display = m==='cbq' ? 'block' : 'none';
+  document.getElementById('m4-exam').style.display = m==='exam' ? 'block' : 'none';
+  document.getElementById('m4-btnA').className = m==='cbq' ? 'btn btn-cyan btn-sm' : 'btn btn-sm';
+  document.getElementById('m4-btnB').className = m==='exam' ? 'btn btn-cyan btn-sm' : 'btn btn-sm';
+}
+function getFilteredCBQ() {
+  const f = document.getElementById('cbq-sub-f').value;
+  return f==='ALL' ? CBQ_BANK : CBQ_BANK.filter(q=>q.sub===f);
+}
+function renderCBQ() {
+  const list = getFilteredCBQ();
+  if(!list.length) return;
+  cbqIdx = ((cbqIdx % list.length) + list.length) % list.length;
+  const q = list[cbqIdx], picked = S.cbqAns[q.id];
+  document.getElementById('cbq-prog').textContent = `${cbqIdx+1} / ${list.length}`;
+  document.getElementById('cbq-sub-b').textContent = q.sub;
+  document.getElementById('cbq-type-b').textContent = q.type;
+  document.getElementById('cbq-q').textContent = `Q${q.id}. ${q.q}`;
+  document.getElementById('cbq-opts').innerHTML = q.opts.map((o,i)=>{
+    let cls = '';
+    if(picked !== undefined) {
+      if(i === q.ans) cls = 'btn-em';
+      else if(i === picked) cls = 'btn-rs';
+    }
+    return `<button class="btn ${cls}" style="justify-content:flex-start;text-align:left;white-space:normal;" onclick="pickCBQ(${q.id},${i})">${esc(o)}</button>`;
+  }).join('');
+  const exp = document.getElementById('cbq-exp');
+  if(picked !== undefined) {
+    exp.style.display = 'block';
+    exp.innerHTML = `<strong>${picked===q.ans?'&#10003; CORRECT':'&#10007; INCORRECT'} — CBSE Marking Scheme:</strong> ${esc(q.exp)}`;
+  } else exp.style.display = 'none';
+
+  const keys = Object.keys(S.cbqAns);
+  const corr = keys.filter(id => { const item=CBQ_BANK.find(x=>x.id==id); return item && S.cbqAns[id]===item.ans; }).length;
+  document.getElementById('cbq-acc').textContent = keys.length ? `Accuracy: ${Math.round((corr/keys.length)*100)}% (${corr}/${keys.length})` : 'Accuracy: --%';
+}
+function pickCBQ(id, optIdx) { S.cbqAns[id] = optIdx; save(); renderCBQ(); }
+function cbqStep(d) { cbqIdx += d; renderCBQ(); }
+function cbqReset() { S.cbqAns = {}; cbqIdx = 0; save(); renderCBQ(); toast('CBQ Bank Reset'); }
+function cbqToVault() {
+  const q = getFilteredCBQ()[cbqIdx]; if(!q) return;
+  S.errors.unshift({ id:Date.now(), sub:q.sub, tag:'CBQ', ch:`CBQ Q${q.id} (${q.type})`, txt:`${q.q.slice(0,110)} | Fix: ${q.exp}`.slice(0,280), d1:false, d3:false, d7:false, due:isoAdd(1) });
+  save(); toast('Logged to Mistake Vault!');
+}
+
+let exm = { phase:'READY', remMs:180*60000, totMs:180*60000, endMs:0, run:false, audit:AUDIT_ITEMS.map(()=>false) };
+function exmSubChange() {
+  const s = document.getElementById('exm-sub').value;
+  exm.run = false; exm.phase = 'READY';
+  exm.totMs = (s==='IT'?120:180)*60000; exm.remMs = exm.totMs;
+  document.getElementById('exm-wbtn').innerHTML = '&#9997; Start Writing';
+  exmDraw();
+}
+function exmStartRead() {
+  exm.phase = 'READING (10:15–10:30)'; exm.totMs = 15*60000; exm.remMs = 15*60000;
+  exm.endMs = Date.now() + exm.remMs; exm.run = true; exmDraw(); toast('15-Min Reading Time Started!');
+}
+function exmToggleWrite() {
+  if(exm.run && exm.phase.startsWith('WRITING')) {
+    exm.remMs = Math.max(0, exm.endMs - Date.now()); exm.run = false;
+    document.getElementById('exm-wbtn').innerHTML = '&#9654; Resume Writing';
+  } else {
+    const s = document.getElementById('exm-sub').value;
+    if(!exm.phase.startsWith('WRITING')) { exm.totMs = (s==='IT'?120:180)*60000; exm.remMs = exm.totMs; }
+    exm.phase = 'WRITING (10:30 AM)'; exm.endMs = Date.now() + exm.remMs; exm.run = true;
+    document.getElementById('exm-wbtn').innerHTML = '&#10074;&#10074; Pause';
+  }
+  exmDraw();
+}
+function exmReset() { exmSubChange(); toast('Exam Simulator Reset'); }
+function exmSync() {
+  exm.remMs = Math.max(0, exm.endMs - Date.now()); exmDraw();
+  if(exm.remMs <= 0) { exm.run = false; beep(false); toast(exm.phase.startsWith('READING') ? 'Reading Time Over! Start Writing!' : 'Pens Down! Time Over!'); }
+}
+function exmDraw() {
+  const s = Math.ceil(exm.remMs/1000), h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sc=s%60;
+  document.getElementById('exm-clk').textContent = `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(sc).padStart(2,'0')}`;
+  document.getElementById('exm-phase').textContent = exm.phase;
+  document.getElementById('exm-pb').style.width = Math.min(100, Math.round(((exm.totMs-exm.remMs)/Math.max(1,exm.totMs))*100)) + '%';
+}
+function renderAudit() {
+  document.getElementById('aud-sc').textContent = `${exm.audit.filter(Boolean).length} / ${AUDIT_ITEMS.length}`;
+  document.getElementById('aud-list').innerHTML = AUDIT_ITEMS.map((t,i)=>`
+    <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid ${exm.audit[i]?'var(--emerald)':'var(--border)'};cursor:pointer;font-size:12px;">
+      <input type="checkbox" ${exm.audit[i]?'checked':''} onchange="exm.audit[${i}]=!exm.audit[${i}];renderAudit()" style="margin-top:2px;accent-color:var(--emerald);">
+      <span>${esc(t)}</span>
+    </label>`).join('');
+}
+function exmSaveScore() {
+  const sub = document.getElementById('exm-sub').value, maxT = sub==='IT'?50:80, intM = sub==='IT'?50:20;
+  const sc = parseFloat(document.getElementById('exm-score').value);
+  if(!Number.isFinite(sc) || sc < 0 || sc > maxT) return toast(`Enter valid marks (0–${maxT})`);
+  const name = document.getElementById('exm-pname').value.trim() || `3-Hr ${sub} Simulation`;
+  S.papers.push({ id:Date.now(), date:isoAdd(0), sub, name, sc, maxT, intM, type:'SQP', pct:Math.round(((sc+intM)/(maxT+intM))*1000)/10 });
+  document.getElementById('exm-score').value = ''; save(); toast('Saved to Paper Analytics!'); goTab('mock');
+}
+
+// ============================================================================
+// 10. MODULE 5: 4-TAG MISTAKE & SILLY-SLIP VAULT
+// ============================================================================
+function addErr() {
+  const txt = document.getElementById('err-txt').value.trim();
+  if(!txt) return toast('Write the mistake & fix!');
+  S.errors.unshift({ id:Date.now(), sub:document.getElementById('err-sub').value, tag:document.getElementById('err-tag').value, ch:document.getElementById('err-ch').value.trim()||'General', txt, d1:false, d3:false, d7:false, due:isoAdd(1) });
+  document.getElementById('err-txt').value = ''; document.getElementById('err-ch').value = ''; document.getElementById('err-chc').textContent = '0 / 280';
+  save(); renderErr(); toast('Mistake Logged!');
+}
+function togErrRep(id, f) {
+  const e = S.errors.find(x=>x.id===id); if(!e) return;
+  e[f] = !e[f];
+  e.due = e.d7 ? isoAdd(30) : e.d3 ? isoAdd(7) : e.d1 ? isoAdd(3) : isoAdd(1);
+  save(); renderErr();
+}
+function delErr(id) { S.errors = S.errors.filter(x=>x.id!==id); save(); renderErr(); }
+function renderErr() {
+  const tags = { CON:0, STEP:0, CBQ:0, PRES:0 };
+  S.errors.forEach(e => { tags[e.tag] = (tags[e.tag]||0)+1; });
+  const tot = Math.max(1, S.errors.length);
+  const clr = { CON:'var(--rose)', STEP:'var(--amber)', CBQ:'var(--violet)', PRES:'var(--cyan)' };
+  document.getElementById('err-bars').innerHTML = Object.keys(tags).map(k=>{
+    const pct = Math.round((tags[k]/tot)*100);
+    return `<div><div class="flex jcb mono" style="font-size:10.5px;margin-bottom:2px;"><span>[${k}]</span><span>${tags[k]} (${pct}%)</span></div><div class="pbar"><div class="pfill" style="width:${pct}%;background:${clr[k]};"></div></div></div>`;
+  }).join('');
+  const topTag = Object.entries(tags).sort((a,b)=>b[1]-a[1])[0];
+  const rxMap = { CON:'Re-read NCERT shaded boxes & activities for weak chapters.', STEP:'Write every formula, Given/To Prove & SI unit explicitly.', CBQ:'Practice 15 Assertion-Reason & Case-Study Qs in Module 4.', PRES:'Underline keywords, box final answers & draw neat pencil diagrams.' };
+  document.getElementById('err-rx').innerHTML = `<strong>TOP LEAK REPAIR ([${topTag[0]}]):</strong> ${rxMap[topTag[0]]}`;
+
+  const fs = document.getElementById('err-f-sub').value, ft = document.getElementById('err-f-tag').value, fd = document.getElementById('err-f-due').value, today = isoAdd(0);
+  const list = S.errors.filter(e=>{
+    if(fs!=='ALL' && e.sub!==fs) return false;
+    if(ft!=='ALL' && e.tag!==ft) return false;
+    const mast = e.d1 && e.d3 && e.d7;
+    if(fd==='DUE' && (mast || e.due > today)) return false;
+    if(fd==='DONE' && !mast) return false;
+    return true;
+  });
+  document.getElementById('err-cnt').textContent = `${list.length} / ${S.errors.length} Logs`;
+  document.getElementById('err-list').innerHTML = list.length ? list.map(e=>{
+    const pCls = e.tag==='CON'?'p-rs':e.tag==='STEP'?'p-am':e.tag==='CBQ'?'p-vi':'p-cyan';
+    const mast = e.d1 && e.d3 && e.d7;
+    return `<div style="padding:10px;border-radius:10px;background:var(--input);border:1px solid ${mast?'var(--emerald)':'var(--border)'};">
+      <div class="flex fwrap jcb aic g6" style="margin-bottom:6px;">
+        <div class="flex fwrap aic g6">
+          <span class="pill ${pCls}" style="font-size:10px;padding:1px 6px;">[${e.tag}]</span>
+          <span class="mono" style="font-size:11px;font-weight:800;color:var(--strong);">${esc(e.sub)}</span>
+          <span class="mono" style="font-size:10px;color:var(--muted);">&bull; ${esc(e.ch)}</span>
+        </div>
+        <div class="flex fwrap aic g6">
+          <button class="btn btn-sm ${e.d1?'btn-em':''}" style="min-height:26px;font-size:10px;" onclick="togErrRep(${e.id},'d1')">D+1 ${e.d1?'&#10003;':''}</button>
+          <button class="btn btn-sm ${e.d3?'btn-em':''}" style="min-height:26px;font-size:10px;" onclick="togErrRep(${e.id},'d3')">D+3 ${e.d3?'&#10003;':''}</button>
+          <button class="btn btn-sm ${e.d7?'btn-em':''}" style="min-height:26px;font-size:10px;" onclick="togErrRep(${e.id},'d7')">D+7 Cold ${e.d7?'&#10003;':''}</button>
+          <button class="btn btn-sm p-rs" style="min-height:26px;" onclick="delErr(${e.id})">&times;</button>
+        </div>
+      </div>
+      <div style="font-size:12.5px;line-height:1.5;color:var(--text);">${esc(e.txt)}</div>
+    </div>`;
+  }).join('') : `<div class="mono" style="text-align:center;padding:16px;color:var(--muted);">No mistakes match this filter.</div>`;
+}
+
+// ============================================================================
+// 11. MODULE 6: FLASHCARDS & 10-MIN BLANK-SHEET ARENA
+// ============================================================================
+let fcIdx=0, fcFlip=false;
+function getFilteredFC() {
+  const c = document.getElementById('fc-cat').value;
+  if(c==='ALL') return S.cards;
+  if(c==='REV') return S.cards.filter(x=>x.r!=='got');
+  return S.cards.filter(x=>x.sub===c);
+}
+function renderFC() {
+  const list = getFilteredFC();
+  if(!list.length) { document.getElementById('fc-prog').textContent='0 / 0'; document.getElementById('fc-body').textContent='All cards mastered in this filter!'; return; }
+  fcIdx = ((fcIdx%list.length)+list.length)%list.length;
+  const c = list[fcIdx];
+  document.getElementById('fc-prog').textContent = `${fcIdx+1} / ${list.length}`;
+  document.getElementById('fc-tag').textContent = `${c.sub} • ${c.r==='got'?'GOT IT':'REVIEW'}`;
+  document.getElementById('fc-side').textContent = fcFlip ? 'ANSWER (TAP TO FLIP)' : 'PROMPT (TAP TO FLIP)';
+  document.getElementById('fc-body').textContent = fcFlip ? c.b : c.f;
+}
+function fcMove(d) { fcIdx+=d; fcFlip=false; renderFC(); }
+function fcRate(r) { const list=getFilteredFC(); if(!list.length)return; const c=S.cards.find(x=>x.id===list[fcIdx].id); if(c)c.r=r; fcIdx++; fcFlip=false; save(); renderFC(); }
+
+let bRemMs=10*60000, bEndMs=0, bRun=false, bChk={};
+function toggleBlurt() {
+  if(bRun){ bRemMs=Math.max(0,bEndMs-Date.now()); bRun=false; document.getElementById('blurt-btn').innerHTML='&#9654; 10m'; }
+  else { if(bRemMs<=0)bRemMs=10*60000; bEndMs=Date.now()+bRemMs; bRun=true; document.getElementById('blurt-btn').innerHTML='&#10074;&#10074;'; }
+  blurtDraw();
+}
+function resetBlurt() { bRun=false; bRemMs=10*60000; document.getElementById('blurt-btn').innerHTML='&#9654; 10m'; document.getElementById('blurt-pad').value=''; blurtDraw(); }
+function blurtSync() { bRemMs=Math.max(0,bEndMs-Date.now()); blurtDraw(); if(bRemMs<=0){ bRun=false; beep(false); toast('10-Min Blurt Done! Verify your 10 items.'); document.getElementById('blurt-btn').innerHTML='&#9654; 10m'; } }
+function blurtDraw() { const s=Math.ceil(bRemMs/1000); document.getElementById('blurt-clk').textContent=`${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`; }
+function renderBlurt() {
+  const u = document.getElementById('blurt-u').value, items = BLURTS[u]||[];
+  document.getElementById('blurt-list').innerHTML = items.map((it,i)=>{
+    const k=u+'_'+i, on=Boolean(bChk[k]);
+    return `<label style="display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:7px;background:var(--input);border:1px solid ${on?'var(--emerald)':'var(--border)'};font-size:11.5px;cursor:pointer;">
+      <input type="checkbox" ${on?'checked':''} onchange="bChk['${k}']=!bChk['${k}'];renderBlurt()" style="accent-color:var(--emerald);">
+      <span>${esc(it)}</span>
+    </label>`;
+  }).join('');
+  blurtDraw();
+}
+
+// ============================================================================
+// 12. MODULE 7: SAMPLE PAPER ANALYTICS & 95%+ SVG TRAJECTORY
+// ============================================================================
+function logPaper() {
+  const sub = document.getElementById('lg-sub').value;
+  const name = document.getElementById('lg-name').value.trim() || `${sub} Sample Paper`;
+  const sc = parseFloat(document.getElementById('lg-sc').value);
+  const maxT = parseFloat(document.getElementById('lg-max').value) || (sub==='IT'?50:80);
+  const intM = parseFloat(document.getElementById('lg-int').value) || 0;
+  const maxI = sub==='IT'?50:20;
+  if(!Number.isFinite(sc) || sc<0 || sc>maxT) return toast(`Enter Theory marks (0–${maxT})`);
+  const pct = Math.round(((sc+intM)/(maxT+maxI))*1000)/10;
+  S.papers.push({ id:Date.now(), date:isoAdd(0), sub, name, sc, maxT, intM, type:document.getElementById('lg-type').value, pct });
+  document.getElementById('lg-name').value=''; document.getElementById('lg-sc').value='';
+  save(); renderAnalytics(); toast(`Logged ${pct}%!`);
+}
+function delPaper(id) { S.papers = S.papers.filter(p=>p.id!==id); save(); renderAnalytics(); }
+function renderAnalytics() {
+  const list = S.papers;
+  const avg = list.length ? (list.reduce((a,p)=>a+p.pct,0)/list.length).toFixed(1) : '--';
+  document.getElementById('an-avg').textContent = `AVG: ${avg}%`;
+  document.getElementById('lg-cnt').textContent = `${list.length} Papers`;
+  document.getElementById('low-rec-box').style.display = list.some(p=>p.pct<85) ? 'block' : 'none';
+
+  // SVG Chart
+  const W=720, H=225, padL=40, padR=20, padT=18, padB=28;
+  const yOf = v => padT + (1 - Math.max(0,Math.min(100,v))/100)*(H-padT-padB);
+  let svg = `<rect width="${W}" height="${H}" fill="transparent"/>`;
+  [0,25,50,75,100].forEach(g=>{
+    const y=yOf(g);
+    svg += `<line x1="${padL}" y1="${y}" x2="${W-padR}" y2="${y}" stroke="rgba(148,163,184,0.16)"/>`;
+    svg += `<text x="${padL-6}" y="${y+3}" fill="#64748b" font-size="9.5" font-family="monospace" text-anchor="end">${g}%</text>`;
+  });
+  [{v:95,c:'#10b981',l:'95% TARGET'},{v:90,c:'#f59e0b',l:'90% SAFETY'}].forEach(r=>{
+    const y=yOf(r.v);
+    svg += `<line x1="${padL}" y1="${y}" x2="${W-padR}" y2="${y}" stroke="${r.c}" stroke-width="1.3" stroke-dasharray="5 4"/>`;
+    svg += `<text x="${W-padR-2}" y="${y-3}" fill="${r.c}" font-size="9" font-family="monospace" text-anchor="end">${r.l}</text>`;
+  });
+  if(list.length) {
+    const pts = list.map((p,i)=>({ x: list.length===1?(padL+W-padR)/2 : padL+(i/(list.length-1))*(W-padL-padR), y:yOf(p.pct), p }));
+    if(pts.length>1) svg += `<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="${pts.map(p=>`${p.x},${p.y}`).join(' ')}"/>`;
+    pts.forEach((pt,i)=>{
+      svg += `<circle cx="${pt.x}" cy="${pt.y}" r="4.5" fill="${pt.p.pct>=95?'#10b981':pt.p.pct>=85?'#38bdf8':'#f43f5e'}" stroke="#080c14" stroke-width="1.5"/>`;
+      svg += `<text x="${pt.x}" y="${pt.y-8}" fill="#ffffff" font-size="9.5" font-family="monospace" text-anchor="middle">${pt.p.pct}%</text>`;
+      svg += `<text x="${pt.x}" y="${H-8}" fill="#94a3b8" font-size="9" font-family="monospace" text-anchor="middle">${pt.p.sub.slice(0,3)}${i+1}</text>`;
+    });
+  } else {
+    svg += `<text x="${W/2}" y="${H/2}" fill="#64748b" font-size="12" font-family="monospace" text-anchor="middle">Log your first Sample Paper or Pre-Board score to plot your 95%+ trajectory</text>`;
+  }
+  document.getElementById('an-svg').innerHTML = svg;
+
+  // Subject-Wise Avg Bars
+  const subs = ['Maths','Science','IT','English','Odia','SST'];
+  document.getElementById('sub-avgs').innerHTML = subs.map(sb=>{
+    const sp = list.filter(p=>p.sub===sb);
+    const a = sp.length ? (sp.reduce((x,p)=>x+p.pct,0)/sp.length) : 0;
+    return `<div><div class="flex jcb mono" style="font-size:11px;margin-bottom:3px;"><span>${sb}</span><span style="color:${a>=95?'var(--emerald)':a>=85?'var(--cyan)':'var(--dim)'};">${sp.length?a.toFixed(1)+'% ('+sp.length+')':'--'}</span></div><div class="pbar"><div class="pfill" style="width:${a}%;background:${a>=95?'var(--emerald)':a>=85?'var(--cyan)':'var(--amber)'};"></div></div></div>`;
+  }).join('');
+
+  document.getElementById('lg-tbody').innerHTML = list.length ? list.slice().reverse().map(p=>`
+    <tr class="mono"><td>${esc(p.date)}</td><td>${esc(p.sub)}</td><td style="font-family:var(--sans);font-weight:700;color:var(--strong);">${esc(p.name)}</td><td>${p.sc}/${p.maxT}</td><td style="font-weight:800;color:${p.pct>=95?'var(--emerald)':p.pct<85?'var(--rose)':'var(--cyan)'};">${p.pct}%</td><td><button class="btn btn-sm p-rs" style="min-height:24px;" onclick="delPaper(${p.id})">&times;</button></td></tr>
+  `).join('') : `<tr><td colspan="6" class="mono" style="text-align:center;color:var(--muted);padding:16px;">No papers logged yet.</td></tr>`;
+}
+
+// ============================================================================
+// 13. DRAWERS: FORMULA VAULT (F) & 95%+ BEST-OF-5 SIMULATOR (P)
+// ============================================================================
+let fvSub = 'Maths';
+function renderFormVault() {
+  document.getElementById('fv-tabs').innerHTML = Object.keys(FORM_VAULT).map(k=>`<button class="btn btn-sm ${fvSub===k?'btn-cyan':''}" onclick="fvSub='${k}';renderFormVault()">${k}</button>`).join('');
+  document.getElementById('fv-body').innerHTML = FORM_VAULT[fvSub];
+}
+
+function updSim(key, idx, val) { S.sim[key][idx] = Number(val); save(); renderSim(); }
+function renderSim() {
+  const keys = ['math','sci','it','eng','odia','sst'];
+  const totals = {};
+  keys.forEach(k => { totals[k] = (S.sim[k][0]||0) + (S.sim[k][1]||0); });
+  const allAvg = (Object.values(totals).reduce((a,b)=>a+b,0) / 6);
+
+  // CBSE Best-of-5 with IT 402 skill replacement:
+  // English + Odia (2 languages) or 1 Lang + top 4; standard CBSE Class 10 skill rule allows IT 402 to replace the lowest of Maths/Science/SST.
+  const core3 = [totals.math, totals.sci, totals.sst];
+  const minCore = Math.min(...core3);
+  const replaced = totals.it > minCore ? (totals.math + totals.sci + totals.sst - minCore + totals.it) : (totals.math + totals.sci + totals.sst);
+  const best5 = (totals.eng + totals.odia + replaced) / 5;
+
+  document.getElementById('sim-b5').textContent = best5.toFixed(1) + '%';
+  document.getElementById('sim-all').textContent = allAvg.toFixed(1) + '%';
+  const need = Math.max(0, Math.ceil(475 - (best5*5)));
+  document.getElementById('sim-verdict').innerHTML = best5 >= 95
+    ? `<strong style="color:var(--emerald);">&#10003; 95%+ TARGET LOCKED!</strong> (${(best5*5).toFixed(0)}/500 Best-of-5). ${totals.it>minCore?'IT 402 replaced your lowest main subject!':''}`
+    : `<strong style="color:var(--amber);">NEED +${need} MORE MARKS</strong> across your Best-of-5 subjects to hit 95.0% (475/500).`;
+
+  document.getElementById('sim-sliders').innerHTML = keys.map(k=>{
+    const s = SUBJECTS[k], t = S.sim[k][0], i = S.sim[k][1];
+    return `<div style="padding:9px;border-radius:9px;background:var(--input);border:1px solid var(--border);">
+      <div class="flex jcb aic mono" style="font-size:11px;font-weight:800;margin-bottom:5px;">
+        <span style="color:var(--strong);">${s.name.split(' ')[0]} (${s.code})</span>
+        <span style="color:${t+i>=95?'var(--emerald)':'var(--cyan)'};">${t+i} / 100</span>
+      </div>
+      <div class="flex jcb aic mono" style="font-size:10px;color:var(--dim);"><span>Theory: ${t}/${s.maxT}</span><input type="range" min="0" max="${s.maxT}" value="${t}" style="width:62%;" oninput="updSim('${k}',0,this.value)"></div>
+      <div class="flex jcb aic mono" style="font-size:10px;color:var(--dim);margin-top:4px;"><span>Int/Prac: ${i}/${s.maxI}</span><input type="range" min="0" max="${s.maxI}" value="${i}" style="width:62%;" oninput="updSim('${k}',1,this.value)"></div>
+    </div>`;
+  }).join('');
+}
+
+// ============================================================================
+// 14. MODULE 8: FOREVER-FREE HOSTING KIT, BACKUP & LOGISTICS
+// ============================================================================
+let instTab = 'and';
+function setInstallTab(t) {
+  instTab = t;
+  ['and','ios','lap'].forEach(k=>document.getElementById('it-'+k).className = k===t ? 'btn btn-cyan btn-sm' : 'btn btn-sm');
+  const g = {
+    and: '<strong>Android (Chrome):</strong> 1) Download the 3 files above & upload to free GitHub Pages or Cloudflare Pages. 2) Open your HTTPS URL in Chrome. 3) Tap <strong>&#9889; Install Native App</strong> (or &#8942; Menu &rarr; Install app). Works 100% offline in Airplane Mode.',
+    ios: '<strong>iPhone / iPad (Safari):</strong> 1) Open your free GitHub/Cloudflare Pages HTTPS link in <strong>Safari</strong>. 2) Tap <strong>Share</strong> &rarr; <strong>Add to Home Screen</strong> &rarr; <strong>Add</strong>. Launches full-screen like a native iOS app.',
+    lap: '<strong>Windows / Mac / Linux (Chrome/Edge):</strong> 1) Open your HTTPS link in Chrome or Edge. 2) Click the <strong>Install</strong> icon in the address bar (or <strong>&#9889; Install Native App</strong> above). Pin to Taskbar/Dock.'
+  };
+  document.getElementById('install-guide').innerHTML = g[t];
+}
+function dlFile(name, content, mime) {
+  const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([content],{type:mime})); a.download=name; a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1500);
+}
+function downloadIndexHTML() {
+  const cl = document.documentElement.cloneNode(true);
+  cl.querySelectorAll('[data-dyn-pwa="1"]').forEach(n=>n.remove());
+  cl.querySelectorAll('.drawer.open,.modal-bg.open,.sheet-bg.open').forEach(n=>n.classList.remove('open'));
+  const t = cl.querySelector('#toast'); if(t){t.classList.remove('show');t.textContent='';}
+  const b = cl.querySelector('#breach-bar'); if(b) b.classList.remove('show');
+  dlFile('index.html', '<!DOCTYPE html>\n'+cl.outerHTML, 'text/html');
+  toast('Downloaded index.html (1 of 3)');
+}
+function downloadManifest() {
+  const m = { name:'CBSE 10 // BOARD 95+ APEX OS (2027)', short_name:'CBSE 10 95+', start_url:'./index.html', scope:'./', display:'standalone', background_color:'#080c14', theme_color:'#080c14', icons:[{src:PWA_ICON_URL,sizes:'192x192',type:'image/svg+xml',purpose:'any maskable'},{src:PWA_ICON_URL,sizes:'512x512',type:'image/svg+xml',purpose:'any maskable'}] };
+  dlFile('manifest.json', JSON.stringify(m,null,2), 'application/manifest+json');
+  toast('Downloaded manifest.json (2 of 3)');
+}
+function downloadSW() {
+  const sw = `const CACHE='cbse10-2027-apex-v1';\nconst ASSETS=['./','./index.html','./manifest.json'];\nself.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(ASSETS)));self.skipWaiting();});\nself.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k)))));self.clients.claim();});\nself.addEventListener('fetch',e=>{if(e.request.method!=='GET')return;e.respondWith(caches.match(e.request).then(c=>c||fetch(e.request).then(r=>{if(r&&r.status===200&&r.type==='basic'){const cp=r.clone();caches.open(CACHE).then(ca=>ca.put(e.request,cp));}return r;}).catch(()=>caches.match('./index.html'))));});\n`;
+  dlFile('sw.js', sw, 'application/javascript');
+  toast('Downloaded sw.js Offline Engine (3 of 3)');
+}
+function exportJSON() { dlFile(`CBSE10_2027_Backup_Day${S.activeDay}.json`, JSON.stringify(S,null,2), 'application/json'); toast('JSON Backup Exported!'); }
+function importJSON(ev) {
+  const f=ev.target.files[0]; if(!f)return;
+  const r=new FileReader(); r.onload=e=>{ try{ S=hydrate(JSON.parse(e.target.result)); save(); boot(); toast('Backup Restored!'); }catch(er){ toast('Invalid JSON File'); } };
+  r.readAsText(f);
+}
+function doReset() { SafeStorage.del(STORE_KEY); S=defState(); save(); document.getElementById('mod-reset').classList.remove('open'); boot(); toast('All Data Reset'); }
+function renderVault() {
+  setInstallTab(instTab);
+  const swSt=document.getElementById('pwa-sw-st'); if(swSt) swSt.textContent=swActive?'Offline SW Active ✓':'PWA Hook Ready';
+  const vh=document.getElementById('v-health');
+  vh.textContent = SafeStorage.isFallback() ? 'Memory Fallback' : ('localStorage' + (IDBMirror.isOk()?' + IndexedDB Mirror':''));
+  vh.className = SafeStorage.isFallback() ? 'pill p-am' : 'pill p-em';
+  document.getElementById('v-counts').textContent = `Records: ${Object.keys(S.days).length} Days | ${Object.keys(S.syl).length} Chapters | ${S.errors.length} Mistakes | ${S.papers.length} Papers`;
+  document.getElementById('log-list').innerHTML = LOGISTICS.map((txt,i)=>`
+    <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:8px;background:var(--input);border:1px solid ${S.log[i]?'var(--emerald)':'var(--border)'};cursor:pointer;font-size:12px;">
+      <input type="checkbox" ${S.log[i]?'checked':''} onchange="S.log[${i}]=!S.log[${i}];save();renderVault()" style="margin-top:2px;accent-color:var(--emerald);">
+      <span>${esc(txt)}</span>
+    </label>`).join('');
+  document.getElementById('v-str').textContent = `${S.strikes.length} Breaches`;
+  document.getElementById('v-tbody').innerHTML = S.strikes.length ? S.strikes.map(x=>`<tr class="mono"><td>${esc(x.t)}</td><td>D${x.d}</td><td>${esc(x.c)}</td><td style="color:var(--rose);font-weight:800;">${x.p}</td></tr>`).join('') : `<tr><td colspan="4" class="mono" style="text-align:center;color:var(--emerald);padding:16px;">ZERO DISTRACTION BREACHES LOGGED.</td></tr>`;
+}
+
+// ============================================================================
+// 15. BOOT
+// ============================================================================
+function boot() {
+  applyTheme();
+  document.getElementById('hdr-day').innerHTML = allDaysList().map(r=>`<option value="${r.day}" style="background:var(--card);color:var(--strong);">D${r.day} (${r.date.slice(0,6)})</option>`).join('');
+  updateTopBar(); tickClocks(); goTab(S.activeTab||'exec');
+}
+window.addEventListener('DOMContentLoaded', () => {
+  boot();
+  setInterval(tickClocks, 1000);
+  if (!SafeStorage.get(STORE_KEY)) {
+    setTimeout(() => { IDBMirror.get(STORE_KEY, v => { if(v){ try{ S=hydrate(JSON.parse(v)); boot(); toast('Restored from IndexedDB Mirror'); }catch(e){} } }); }, 400);
+  }
+});
+</script>
+
+</body></html>
